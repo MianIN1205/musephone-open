@@ -18,7 +18,7 @@ function splitRounds(hist) {
 // 角色名下面那行小字：角色在聊天回复里写 <签名>…</签名> 就更新，没写过时用默认的
 var CHAT_SUB_DEFAULT = '嗯嗯你说我在听';
 function paintChatSubTitle(char) {
-  if (char && char.isGroup && typeof groupMembers === 'function') { document.getElementById('chatRoomSubTitle').textContent = groupMembers(char).map(groupLabel).join('、'); return; }
+  if (char && char.isGroup && typeof groupMembers === 'function') { document.getElementById('chatRoomSubTitle').textContent = groupMembers(char).map(function(member) { return groupNick(char, member); }).join('、'); return; }
   document.getElementById('chatRoomSubTitle').textContent = (char && char.headStatus) || CHAT_SUB_DEFAULT;
 }
 
@@ -74,6 +74,7 @@ function chatFormatRules(char) {
   if (typeof assetRuleFor === 'function') { var assetRule = assetRuleFor(char); if (assetRule) rules.push(assetRule); }
   // 名字下面那行小字：状态变了才写，跟着这次回复一起带回来
   // 个性签名（资料卡上那句，「此刻」卡片第一行）：还没有就写一个，之后很少换
+  if (!char.builtinAssistant) rules.push('你可以自己决定是否给自己起网名。空着也可以。想起网名、用户请你改，或确实有理由换时，在回复末尾另起一行写 <网名>最多七个字符</网名>。中文、英文、符号均可。已有网名平时保持不变。');
   rules.push(char.charBio ? '你的个性签名（资料卡上那句话，像微信的个性签名）现在是「' + char.charBio + '」；心境有比较大的变化时才换（很少），换的时候在全部消息最后另起一行写 <个性签名>不超过 30 个字</个性签名>。'
     : '你还没有个性签名（资料卡上那句话，像微信的个性签名）：这次在全部消息最后另起一行写一个 <个性签名>不超过 30 个字，像你本人会写的</个性签名>。');
   rules.push('如果你此刻的状态有变化（在做什么、心情），在全部消息最后另起一行写 <签名>不超过 12 个字</签名>，' +
@@ -149,17 +150,29 @@ function statusRulesFor(char, drama) {
 
 // 酒馆通用写法：{{char}} = 角色名，{{user}} = 用户名（本聊天所用账号的昵称）；也认旧写法 <BOT> / <USER>。
 // {{// 注释}} 和 {{trim}} 直接去掉，{{newline}} 换成换行
-function fillMacros(text, char) {
+function charPromptName(char) {
+  return char.builtinAssistant && typeof MIANIN_NAME !== 'undefined' ? MIANIN_NAME : (char.charName || '').trim() || (char.charAlias || '').trim();
+}
+function fillMacros(text, char, group, names) {
   if (!text) return text;
   char = char || {};
-  var charName = char.charAlias || char.charName || '角色';
+  if (char.isGroup && typeof groupFill === 'function') return groupFill(char, text);
+  var charName = charPromptName(char) || '角色';
+  var alias = (char.charAlias || '').trim();
+  names = names || {
+    char: charName,
+    '备注': alias,
+    '群昵称': group && typeof groupNick === 'function' ? groupNick(group, char) : (alias || charName)
+  };
   var userName = (typeof resolveCharAccount === 'function' && resolveCharAccount(char).nickname) || '用户';
   return String(text)
     .replace(/\{\{\/\/[\s\S]*?\}\}/g, '')
     .replace(/\{\{\s*trim\s*\}\}/gi, '')
     .replace(/\{\{\s*newline\s*\}\}/gi, '\n')
-    .replace(/\{\{\s*char\s*\}\}|<BOT>/gi, charName)
-    .replace(/\{\{\s*user\s*\}\}|<USER>/gi, userName);
+    .replace(/\{\{\s*(char|user|备注|群昵称)\s*\}\}|<(BOT|USER)>/gi, function(_, key, legacy) {
+      var name = key ? key.toLowerCase() : (legacy.toUpperCase() === 'BOT' ? 'char' : 'user');
+      return name === 'user' ? userName : names[name];
+    });
 }
 
 // 剧情回复的格式要求：最后写一句隐藏的前情。聊天窗口靠它知道剧情空间发生了什么，剧情太长时也用它代替省略的原文
@@ -427,8 +440,9 @@ function buildCharExtra(char) {
   var extra = '';
   var fixed = char.builtinAssistant && typeof MIANIN_PERSONA !== 'undefined';
   var persona = fixed ? MIANIN_PERSONA : char.charPersona;
-  if (fixed) extra += '你的名字是：' + MIANIN_NAME + '。\n';
-  else if (char.charAlias || char.charName) extra += '你的名字是：' + (char.charAlias || char.charName) + '。\n';
+  var name = charPromptName(char);
+  if (name) extra += '你的名字是：' + name + '。\n';
+  if (!fixed && char.charHandle) extra += '你使用的网名：' + char.charHandle + '。\n';
   if (persona)           extra += '你的人设：\n' + persona + '\n';
   if (char.charBirth)    extra += '你的生日：' + birthText(char.charBirth) + '\n';
   if ((char.selfFacts || []).length) extra += '你在聊天里补充过的自己（也是你的设定，要一直保持一致）：\n' + char.selfFacts.map(function(f) { return '- ' + f; }).join('\n') + '\n';
@@ -442,7 +456,7 @@ function buildCharExtra(char) {
   return extra;
 }
 
-function buildMsgs(idx, histOverride, historySession, preview) {
+function buildMsgs(idx, histOverride, historySession, preview, callScene, callHistory = []) {
   var char = charList[idx] || {};
   if (char.isGroup && typeof buildGroupMsgs === 'function') return buildGroupMsgs(char, histOverride || getActiveHistory(idx), preview);   // 群聊（js/chat/group.js）
   var sys  = (document.getElementById('systemPromptTA') ? document.getElementById('systemPromptTA').value.trim() : '');
@@ -458,6 +472,7 @@ function buildMsgs(idx, histOverride, historySession, preview) {
 
   // ── buildMsgs 第二段：历史裁剪（maxMem / ctxTokens / 总结 / 前情） ──
   var history = histOverride || getActiveHistory(idx);
+  var lookupHistory = callScene ? history.concat(callHistory) : null;
   var fullHistory = history;   // 下面会裁剪 history；算「隔了多久」要用完整的记录
   var isDrama = history === getDramaHistory(idx);
 
@@ -494,8 +509,8 @@ function buildMsgs(idx, histOverride, historySession, preview) {
       }
     }
     history = [].concat.apply([], rounds);
-    if (isChatHist && rounds.length < allRounds.length && (preview || historySession)) {
-      recalledText = chatTextRecall(fullHistory, history);
+    if (isChatHist && rounds.length < allRounds.length && (preview || historySession || callScene)) {
+      recalledText = chatTextRecall(lookupHistory || fullHistory, lookupHistory ? history.concat(callHistory) : history);
       if (recalledText) msgs.push(recalledText);
     }
     // 其他引用聊天的功能沿用原来的媒体范围。
@@ -510,7 +525,7 @@ function buildMsgs(idx, histOverride, historySession, preview) {
   if (preview || historySession) richFrom = chatCurrentTurnStart(history);
 
   // ── buildMsgs 第三段：记忆库 ──
-  var memSys = (typeof memoryContextFor === 'function') ? memoryContextFor(char, history) : '';
+  var memSys = (typeof memoryContextFor === 'function') ? memoryContextFor(char, lookupHistory || history, !!callScene) : '';
   if (memSys) {
     var memMsg = { role: 'system', content: memSys };
     if (preview && typeof memoryReadNote === 'function') {
@@ -522,19 +537,19 @@ function buildMsgs(idx, histOverride, historySession, preview) {
     }
     msgs.push(memMsg);
   }
-  if (isChatHist && (preview || historySession)) {
+  if (isChatHist && (preview || historySession || callScene)) {
     var memoryConfig = memCfgOf(char);
-    var dailyRecall = memoryConfig.on && memoryConfig.read && !recalledText ? memDayRecall(char, fullHistory, history) : '';
-    var dailyRule = memDayRule(char, fullHistory);
+    var dailyRecall = memoryConfig.on && memoryConfig.read && !recalledText ? memDayRecall(char, lookupHistory || fullHistory, history) : '';
+    var dailyRule = memDayRule(char, lookupHistory || fullHistory);
     if (dailyRecall) msgs.push({ role: 'system', content: dailyRecall });
-    if (dailyRule) msgs.push({ role: 'system', content: dailyRule });
+    if (dailyRule && !callScene) msgs.push({ role: 'system', content: dailyRule });
   }
 
   // ── buildMsgs 第四段：世界书 + 预设条目 ──
   // 世界书依条目的位置排在聊天记录前、后，或按深度插入。
   // 同一个位置的合成一段「背景设定」，并说清楚这是心里知道的背景：不复述、不反复提、不说「设定」「世界书」
   var wbGroups = { before: [], after: [] }, wbRules = { before: [], after: [] }, depthEntries = [];
-  getActiveWbEntries(char, history, isDrama).forEach(function(e) {
+  getActiveWbEntries(char, lookupHistory || history, isDrama).forEach(function(e) {
     var depth = promptDepth(e.depth);
     var isRule = wbIsRule(e);
     if (depth !== undefined) {
@@ -580,7 +595,7 @@ function buildMsgs(idx, histOverride, historySession, preview) {
   // ── buildMsgs 第五段：历史消息格式化（媒体、日期标记、语音） ──
   var rawHist = history.slice().reverse().map(function(m, i) {
     // 先为最近发来的图片分配看图记录编号，最终仍按聊天原顺序发送。
-    var c = historyVoicePrompt(historyPhotoPrompt(msgContentForAI(m, history.length - 1 - i >= richFrom, char), m, historySession, true), m, historySession);
+    var c = historyVoicePrompt(historyPhotoPrompt(msgContentForAI(m, !callScene && history.length - 1 - i >= richFrom, char), m, historySession, true), m, historySession);
     // 聊天窗口：以前存下的没标点的气泡补个句号再给 TA 看，免得 TA 学着不写标点（小手机靠标点分气泡）
     if (!isDrama && m.role === 'assistant' && typeof c === 'string' && /[\u4e00-\u9fffA-Za-z0-9]$/.test(c)) c += '。';
     var entry = { role: m.role, content: c };
@@ -604,7 +619,8 @@ function buildMsgs(idx, histOverride, historySession, preview) {
   var cross = crossSceneContext(idx, isDrama);
   if (cross) msgs.push({ role: 'system', content: cross });
   msgs.push({ role: 'system', content: '需要发给对方可完整复制的长文本时，用 <长文本>原文</长文本>，不要在其中使用聊天分隔符。需要发送文件时，用 <文件 名字="文件名.txt">全文</文件>。HTML 小网页可用 .html 文件，写成自包含的 HTML、CSS 和 JavaScript。' });
-  if (typeof scenePrompt === 'function') msgs.push({ role: 'system', content: scenePrompt(isDrama) });
+  if (callScene) msgs.push({ role: 'system', content: callScene });
+  else if (typeof scenePrompt === 'function') msgs.push({ role: 'system', content: scenePrompt(isDrama) });
   // 聊天窗口：现在几点、隔了多久、电量、纪念日和日程
   var realSys = isChatHist ? realWorldContext(char, fullHistory) : '';
   if (realSys) msgs.push({ role: 'system', content: realSys });
@@ -612,7 +628,7 @@ function buildMsgs(idx, histOverride, historySession, preview) {
   var peekSys = (isChatHist && typeof peekCaughtPrompt === 'function') ? [peekLockPrompt(char), peekCaughtPrompt(char)].filter(Boolean).join('\n') : '';
   if (peekSys) msgs.push({ role: 'system', content: peekSys });
   // 聊天窗口：这个角色能用的表情包名字（表情包抽屉的设置里按角色打开）
-  var stkSys = (isChatHist && typeof stickerPrompt === 'function') ? stickerPrompt(char) : '';
+  var stkSys = (!callScene && isChatHist && typeof stickerPrompt === 'function') ? stickerPrompt(char) : '';
   if (stkSys) msgs.push({ role: 'system', content: stkSys });
   if (attentionNote) msgs.push(attentionNote);
   // ── buildMsgs 第六段：最终组装（宏替换、文件、深度条目、返回） ──
@@ -635,11 +651,24 @@ function buildMsgs(idx, histOverride, historySession, preview) {
 }
 
 // 发给 AI / 用于总结的消息文字：撤回的只告诉它「撤回了一条消息」，引用的附上引用内容
+function callLineText(line) {
+  return [line.text, line.transcript && '录音转写：' + line.transcript,
+    line.audio && !line.transcript && !line.text && '（有录音，暂无转写）',
+    line.sceneText && '文字画面：' + line.sceneText, (line.frames?.length || line.frame) && '（随此句发送了 ' + (line.frames?.length || 1) + ' 张画面）'].filter(Boolean).join('\n');
+}
+
 function msgTextForAI(m) {
   if (m.recalled) {
     if (m.role !== 'assistant') return '[用户撤回了一条消息]';
     if (m.recalledBy === 'user') return '[你的这条消息被用户撤回了，原本是：' + (m.recalledText || '') + ']';
     return '<撤回>' + (m.recalledText || '') + '</撤回>';
+  }
+  if (Array.isArray(m.callLog?.lines) && m.callLog.lines.length) {
+    var lines = m.callLog.lines.map(function(line) {
+      var text = callLineText(line);
+      return text ? (line.who || '通话') + '：' + text : '';
+    }).filter(Boolean);
+    return [m.content || '通话记录'].concat(lines).join('\n');
   }
   if (m.pat) return patTextForAI(m);
   if (m.note) return m.noteAI || ('（' + m.note + '）');
