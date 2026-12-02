@@ -47,6 +47,19 @@ function replySeparators(text) {
     return part;
   }).join('');
 }
+function splitPrivateChatParts(text) {
+  var normal = replySeparators(text);
+  var result = [];
+  normal.split(/(\x60{3}[\s\S]*?(?:\x60{3}|$))/).forEach(function(part, index) {
+    if (index % 2) {
+      var html = /^\x60{3}html[ \t]*\r?\n([\s\S]*?)\x60{3}$/i.exec(part);
+      result.push(html && msgHtmlLike(html[1]) ? html[1].trim() : part);
+    } else {
+      result.push.apply(result, splitReplyParts(part));
+    }
+  });
+  return result;
+}
 function splitReplyParts(text) {
   var parts = [''];
   replySeparators(text).split(/(```[\s\S]*?(?:```|$))/).forEach(function(part, index) {
@@ -65,11 +78,19 @@ function replyTakeTags(char, text) {
 function commitAssistantReply(hist, raw, list, empty, firstMeta) {
   // ── 第一阶段：从原始回复中提取各种标签和元数据 ──
   var status = '', headStatus = '', recap = '', patBack = false;
-  var th = takeThink(raw);   // 思维链：摘出来存在第一条上，不显示成气泡（见 js/chat/prompt.js）
+  var protectedFiles = [];
+  var token = '\uE000mphone-' + Math.random().toString(36).slice(2) + '-';
+  var masked = String(raw || '').replace(/<文件\s+名字\s*=\s*["“]([^"”<>\n]{1,60})["”]\s*>([\s\S]*?)<\/文件>/g, function(_, name, body) {
+    protectedFiles.push(fileFromText(name, body));
+    return token + (protectedFiles.length - 1) + '\uE001';
+  });
+  var th = takeThink(masked);
   var outFiles = [];
-  raw = th.text.replace(/<文件\s+名字\s*=\s*["“]([^"”<>\n]{1,60})["”]\s*>([\s\S]*?)<\/文件>/g, function(_, name, body) {
-    var file = fileFromText(name, body);
-    if (file) outFiles.push(file);
+  var fileToken = new RegExp(token + '(\\d+)\uE001', 'g');
+  // 文件正文与聊天解析隔离。思维链内部的文件也不会出现在聊天里。
+  th.think = th.think.replace(fileToken, '');
+  raw = th.text.replace(fileToken, function(_, i) {
+    if (protectedFiles[i]) outFiles.push(protectedFiles[i]);
     return '';
   }).replace(/<长文本>([\s\S]*?)<\/长文本>/g, function(_, body) {
     var file = fileFromText('长文本.txt', body);
@@ -123,14 +144,15 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta) {
   var illus = '', isDramaHist = !!(rc && dramaHistories[rc.id] === hist);
   raw = raw.replace(/<配图>([\s\S]*?)(<\/配图>|$)/g, function(_, s) { illus = s.replace(/\s+/g, ' ').trim(); return ''; });
   // ── 第二阶段：拆条、构建消息数组 ──
-  var parts = splitReplyParts(raw);
+  var privateChat = rc && !rc.isGroup && chatHistories[rc.id] === hist;
+  var parts = privateChat ? splitPrivateChatParts(raw) : splitReplyParts(raw);
   if (typeof gameSplitParts === 'function') parts = gameSplitParts(parts);
   // 聊天窗口：角色发的照片 <照片>画面</照片> 拆成单独一条（js/chat/img-use.js）
   if (rc && chatHistories[rc.id] === hist && typeof photoSplitParts === 'function') parts = photoSplitParts(parts);
   if (rc && chatHistories[rc.id] === hist && typeof voiceSplitParts === 'function') parts = voiceSplitParts(parts);
   // 聊天窗口：像微信那样一句一个气泡（每次回复条数设成 1 的角色除外）
   var formatChat = rc && chatHistories[rc.id] === hist && !charBigBubble(rc);
-  if (formatChat) parts = chatSplitLines(parts);
+  if (formatChat && (!privateChat || splitReplyParts(raw).length <= 1)) parts = chatSplitLines(parts, privateChat);
   // 聊天窗口：<撤回>…</撤回> 拆成单独一条，先显示两秒再变成撤回提示
   if (rc && chatHistories[rc.id] === hist) parts = splitRecallParts(parts,
     Object.assign({}, DEFAULT_CHAT_CFG, rc.chatCfg || {}).recallOn &&
@@ -234,7 +256,7 @@ function splitChatActions(text) {
   parts.push(text.slice(at).trim());
   return parts.filter(Boolean);
 }
-function chatSplitLines(parts) {
+function chatSplitLines(parts, privateChat) {
   var out = [];
   parts.forEach(function(p) {
     if (typeof p !== 'string' || msgHtmlLike(p)) { out.push(p); return; }   // 带 HTML 的整条不拆，免得拆坏
@@ -264,7 +286,8 @@ function chatSplitLines(parts) {
       });
     });
   });
-  // 一句太长的，再在逗号处分开
+  if (privateChat) return out;
+  // 群聊沿用原来的长句切分。
   var res = [];
   out.forEach(function(p) { if (typeof p === 'string' && !msgHtmlLike(p)) chatSplitLong(p).forEach(function(x) { res.push(x); }); else res.push(p); });
   return res;
@@ -517,15 +540,14 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   }
   function previewStream(shown) {
     shown = replySeparators(shown);
-    // 写完一句（句末标点）、一行或 ||| 就先冒出来
-    var lastEnd = -1; shown.replace(/[。！？!?…～~][」』”’）)]*/g, function(m0, at) { lastEnd = at + m0.length - 1; return m0; });
-    var cut = Math.max(shown.lastIndexOf('\n'), shown.lastIndexOf('|||') >= 0 ? shown.lastIndexOf('|||') + 2 : -1, lastEnd);
-    if (cut < 0) return;
-    var done = shown.slice(0, cut + 1);
+    var divider = shown.lastIndexOf('|||');
+    if (divider < 0) return;
+    var done = shown.slice(0, divider + 3);
     // 没写完的标记、表情包、撤回先不显示，等正式消息
     done = done.replace(/<撤回>[\s\S]*?(<\/撤回>|$)/g, '').replace(/[\[［【]\s*表情包\s*[:：][^\]］】\n]*[\]］】]?/g, '').replace(/<[^>\n]*$/, '');
     if (!rcCfg.actionOn) done = done.replace(actionRe(), '').replace(/[ \t]{2,}/g, ' ');
-    var parts = chatSplitLines(splitReplyParts(done));
+    if (/`{3}/.test(done) || msgHtmlLike(done)) return;
+    var parts = splitPrivateChatParts(done);
     // 一行刚写完、后面的「〔译〕」或者跟着的动作还没到时，最后一条可能还会变：先不出
     if (parts.length && ACTION_LINE_RE.test(String(parts[parts.length - 1]))) parts.pop();
     var same = previewParts.every(function(p, i) { return parts[i] === p; });
@@ -575,12 +597,18 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   Promise.resolve(pendingVoiceMessages.get(hist)).then(function() {
     if (ctrl.signal.aborted) throw new DOMException('已停止', 'AbortError');
     toolAnchor = hist[hist.length - 1];
-    return !isGrp && typeof memPrepare === 'function' ? memPrepare(replyChar, hist) : null;
-  }).then(function() {
+    return Promise.all([
+      !isGrp && typeof memPrepare === 'function' ? memPrepare(replyChar, hist) : null,
+      sharedPageForReply(hist, ctrl.signal)
+    ]);
+  }).then(function(prepared) {
+    if (ctrl.signal.aborted) throw new DOMException('已停止', 'AbortError');
+    var webPage = prepared[1];
     if (typeof cotModeFor === 'function') cfg.cot = cotModeFor(replyChar, !isChatView);   // 这个角色这个窗口的思考方式（llm.js 的 llmThinkOff 看它）
     // 群聊开了「成员各用自己的模型」：一个个人单独问一遍，拼成一段再按「名字：」拆（js/chat/group.js）
-    if (isGrp && isChatView && typeof groupSoloOn === 'function' && groupSoloOn(replyChar)) return groupSoloText(replyChar, hist, ctrl.signal);
+    if (isGrp && isChatView && typeof groupSoloOn === 'function' && groupSoloOn(replyChar)) return groupSoloText(replyChar, hist, ctrl.signal, webPage);
     var msgs = buildMsgs(replyCharIdx, hist, historySession);
+    if (webPage) msgs.push(webPage);
     var currentTurn = hist.slice(chatCurrentTurnStart(hist));
     var records = historyQuotes(hist, currentTurn);
     var question = currentTurn.filter(function(m) { return !m.recalled && !m.note && !m.imgSrc && !m.file; }).map(function(m) { return m.voice ? m.transcript || '' : m.content; }).join(' ');
@@ -607,6 +635,7 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     var offeredTools = new Set(replyTools.map(function(tool) { return tool.name; }));
     var options = {
     stream: true,
+    imageFallback: isChatView && !isGrp,
     signal: ctrl.signal,
     onVoiceNotes: function(sent) { historySession.sentVoices = sent; },
     onRequestMedia: function(counts) { lastChatRequestMedia.set(hist, { time: Date.now(), counts: counts }); },

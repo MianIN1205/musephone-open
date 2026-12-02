@@ -593,11 +593,15 @@ function buildMsgs(idx, histOverride, historySession, preview, callScene, callHi
 
 
   // ── buildMsgs 第五段：历史消息格式化（媒体、日期标记、语音） ──
+  var imageTurnStart = chatCurrentTurnStart(history);
   var rawHist = history.slice().reverse().map(function(m, i) {
     // 先为最近发来的图片分配看图记录编号，最终仍按聊天原顺序发送。
     var c = historyVoicePrompt(historyPhotoPrompt(msgContentForAI(m, !callScene && history.length - 1 - i >= richFrom, char), m, historySession, true), m, historySession);
     // 聊天窗口：以前存下的没标点的气泡补个句号再给 TA 看，免得 TA 学着不写标点（小手机靠标点分气泡）
     if (!isDrama && m.role === 'assistant' && typeof c === 'string' && /[\u4e00-\u9fffA-Za-z0-9]$/.test(c)) c += '。';
+    if (!isDrama && !callScene && !char.isGroup && m.imgSrc && m.role === 'user' && Array.isArray(c) && history.length - 1 - i >= imageTurnStart) {
+      c.forEach(function(part) { if (part.type === 'image_url') part._newChatImage = true; });
+    }
     var entry = { role: m.role, content: c };
     if (preview && !m.recalled) entry.previewMedia = promptPreviewMedia(m);
     return entry;
