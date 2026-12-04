@@ -1,7 +1,7 @@
 // 眠花糖机 — 收到回复：拆成多条（|||、撤回、表情包、日程）、发送和生成中的 ⏹、重新生成
 
 // 取出 <status>…</status>。角色有时忘了写结尾：遇到 |||、别的标记或者到结尾，就算状态结束
-var STATUS_RE = /<status>([\s\S]*?)(?:<\/status>|(?=\|\|\||<\/?(?:签名|拍一拍|前情|记忆|日程|提醒|闹钟|撤回)[\s>\/])|$)/i;
+var STATUS_RE = /<status>([\s\S]*?)(?:<\/status>|(?=\|\|\||<\/?(?:签名|个性签名|网名|情绪|拍一拍|前情|记忆|日程|提醒|闹钟|撤回)[\s>\/])|$)/i;
 function takeStatus(text) {
   var status = '';
   text = String(text || '').replace(STATUS_RE, function(_, s) { status = s.trim(); return ''; });
@@ -28,6 +28,7 @@ var REPLY_TAGS = [
   { names: ['前情'] },
   { names: ['文件'] },
   { names: ['日程', '提醒', '闹钟'] },
+  { names: ['记住纪念日', '提过纪念日'] },
   { names: ['改密码'], take: 'peekTakeLockTag' },                     // TA 决定改手机密码（js/chat/peek.js）
   { names: ['星星'], take: 'starTakeTag' },                           // 悄悄叠的星星放进星星瓶（js/desk/starjar.js）
   { names: ['待关心', '已关心', '补人设'], take: 'lifeTakeTags' },     // js/char/life.js
@@ -36,7 +37,9 @@ var REPLY_TAGS = [
 ];
 var REPLY_HIDE_RE = new RegExp('<(' + REPLY_TAGS.reduce(function(a, t) { return a.concat(t.names); }, []).join('|') + ')(?![\\u4e00-\\u9fffA-Za-z])[\\s\\S]*?(<\\/\\1>|$)', 'gi');
 function replyHideTags(text) {
-  return String(text || '').replace(REPLY_HIDE_RE, '').replace(/<拍一拍[^>]*>(<\/拍一拍>)?/g, '');
+  var shown = String(text || '').replace(REPLY_HIDE_RE, '').replace(/<拍一拍[^>]*>(<\/拍一拍>)?/g, '');
+  if (typeof EMO_TAG_RE !== 'undefined') shown = shown.replace(EMO_TAG_RE, '').replace(/<情绪(?=[\s/>]|$)[^>]*$/g, '');
+  return shown;
 }
 function replySeparators(text) {
   return String(text || '').split(/(```[\s\S]*?(?:```|$))/).map(function(part, i) {
@@ -103,7 +106,8 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta) {
   // 状态栏：聊天和剧情按各自选中的规则提取并渲染。
   var sc = charOfHistory(hist), sDrama = !!(sc && dramaHistories[sc.id] === hist);
   var sLook = sc && (chatHistories[sc.id] === hist || (sDrama && statusOnFor(sc, true))) ? statusLookFor(sc, sDrama) : null;
-  var sSpec = sLook && sLook.statusOn ? statusSpec(sLook) : null;
+  var systemStatus = !sDrama && sc && chatHistories[sc.id] === hist && typeof isSystemStatus === 'function' && isSystemStatus(sc);
+  var sSpec = !systemStatus && sLook && sLook.statusOn ? statusSpec(sLook) : null;
   if (sSpec && typeof statusRegexTake === 'function') {
     var rt = statusRegexTake(sSpec, status || raw);
     if (rt.status) { if (!status) raw = rt.text; status = rt.status; }
@@ -123,6 +127,17 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta) {
   if (typeof memExtractTags === 'function') {
     var hc = charOfHistory(hist);
     raw = memExtractTags(hc, raw, hc && dramaHistories[hc.id] === hist ? 'drama' : 'chat', hist);
+  }
+  // v0.5 暮色感知：从回复中提取情绪标签 → 推动情绪状态机
+  var twilightPrivate = sc && !sc.builtinAssistant && !sc.isGroup && chatHistories[sc.id] === hist;
+  if (twilightPrivate && typeof emoExtractTag === 'function') {
+    var plainReply = emoExtractTag(sc, raw);
+    // 没写情绪标签时，保留已有的正文回退。
+    if (plainReply === raw) {
+      var guessedEmotion = emoGuessFromText(plainReply);
+      if (guessedEmotion) emoMerge(sc, guessedEmotion, 2);
+    }
+    raw = plainReply;
   }
   // 聊天窗口关了动描：新回复里 *星号* 包住的动作描写直接去掉（已经存下的消息不动）
   var rc = charOfHistory(hist);
@@ -164,7 +179,7 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta) {
   var added = parts.map(function(p) {
     return typeof p === 'string' ? { role: 'assistant', content: p, time: now } : Object.assign({ role: 'assistant', time: now }, p);
   });
-  if (added.length && status) {
+  if (added.length && status && !systemStatus) {
     added[added.length - 1].status = status;
     if (sLook && typeof statusBodyOf === 'function') statusBodyOf(sc, sLook, added[added.length - 1]);   // 收到时就画好存起来，以后打开面板直接用
   }
@@ -183,7 +198,19 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta) {
     if (list) renderHistMsg(m, list, empty);
     else delete m._flash;   // 没在看这个对话：回来时直接是撤回提示
   });
-  if (status && typeof refreshStatusPanel === 'function') refreshStatusPanel();
+  if (twilightPrivate && added.length) {
+    if (typeof intimacyUpdate === 'function') intimacyUpdate(sc, hist);
+    if (systemStatus) {
+      var lastStatusMsg = added[added.length - 1];
+      lastStatusMsg.status = '[系统状态栏]';
+      var notes = readSystemStatusNotes(status);
+      if (Object.keys(notes).length) lastStatusMsg.statusNotes = notes;
+      lastStatusMsg.statusHtml = systemStatusHtml(sc, notes);
+      lastStatusMsg.statusLined = false;
+    }
+    saveCharList();
+  }
+  if ((status || (systemStatus && added.length)) && typeof refreshStatusPanel === 'function') refreshStatusPanel();
   // 照片、配图：生图模式下排队画出来（画好前先是文字图片）
   if (typeof genPendingPhotos === 'function' && rc && imgUse(isDramaHist ? 'drama' : 'chat') === 'gen') genPendingPhotos(hist, added.filter(function(m) { return m.textImg; }), rc);
   return added;
@@ -405,6 +432,15 @@ function genReattach() {
 // 5. 完成 / 出错处理
 function sendMsg(userText, requestOnly, onDone, onFailure) {
   var cfg = getApiCfg(charList[openingChatCharIdx]);
+  if (mphoneIsSleeping()) {
+    var sleepError = mphoneSleepError();
+    if (onFailure) onFailure(sleepError, cfg);
+    else {
+      showToast(sleepError.message, 'plain');
+      if (onDone) onDone([]);
+    }
+    return;
+  }
   if (!cfg.url || !cfg.key || !cfg.model) {
     var error = new Error(!cfg.url || !cfg.key ? '请先在设置中填写 API 地址和密钥' : '请先选择模型');
     if (onFailure) onFailure(error, cfg);
@@ -437,6 +473,7 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   }
   var listId = isChatView ? 'chatMsgList' : 'dramaMsgList';
   if (!requestOnly && userText) { var um = { role: 'user', content: userText, time: Date.now() }; hist.push(um); renderHistMsg(um); saveHistories(); }
+  var importantDates = isChatView && !isGrp ? importantDateContext(replyChar, hist) : null;
   var typing = appendMsg('ai', '', true);
   var ctrl = new AbortController();
   var aiText = '';
@@ -487,7 +524,9 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   }
   // 打字气泡换成正式消息（可能拆成多条、带状态栏）。回复到达时如果已经离开这个对话，
   // 只写进记录并记为未读；切走又切回来时打字气泡已被重绘掉，就画到当前列表里
+  var deliveryStarted = false;
   function deliver(text) {
+    deliveryStarted = true;
     typing.row.remove();
     var shownCount = previewRows.length;   // 已经冒出来的几条：收完以后这些直接显示，剩下的接着一条条出
     clearPreview();
@@ -499,9 +538,12 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     text = saveHistoryVoiceNotes(text, historySession, hist);
     text = saveHistoryPhotoNotes(text, historySession, hist).replace(/<回查记录>[\s\S]*?(<\/回查记录>|$)/g, '').trim();
     if (!isGrp) text = replyTakeTags(replyChar, text);   // 改密码、星星、待关心、记下持有…（见上面的标签表）
+    var dateChanges = importantDates ? takeImportantDateTags(text, importantDates) : null;
+    if (dateChanges) text = dateChanges.text;
     var mark = list ? list.lastChild : null;
     var lead = !toolAnchor && toolRun.entries.length ? toolRun : null;
     var added = (isGrp && isChatView) ? groupCommitReply(replyChar, hist, text, list) : commitAssistantReply(hist, text, list, null, lead ? { mcpLead: lead } : null);
+    if (dateChanges && added.length) saveImportantDates(replyChar, importantDates, dateChanges);
     if (lead && added.length && generation.toolNotice) {
       var provisional = generation.toolNotice;
       if (list && provisional.open) {
@@ -576,20 +618,11 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   var started = false;
   function finishStream() {
     endGen();
-    if (aiText) {
-      var added = deliver(aiText);
-      if (isChatView) maybeAutoSummarize(replyCharIdx);
-      if (onDone) onDone(added);
-    } else {
-      typing.row.remove();
-      clearPreview();
-      var error = new Error('未收到回复内容');
-      if (onFailure) onFailure(error, cfg);
-      else {
-        showReplyError(error);
-        if (onDone) onDone([]);
-      }
-    }
+    if (!aiText.trim()) throw new Error('未收到回复内容');
+    var added = deliver(aiText);
+    if (!added.length) throw new Error('模型返回了内容，但没有可显示的回复');
+    if (isChatView) maybeAutoSummarize(replyCharIdx);
+    if (onDone) onDone(added);
   }
   // 开了 MCP 时把工具交给模型；用工具的过程显示在打字气泡里
   var mcpTools = (!isGrp && typeof mcpActiveTools === 'function') ? mcpActiveTools() : [];
@@ -630,7 +663,10 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     var replyFocus = isChatView && !isGrp && currentTurn.length ? '先接住用户最后这一轮说的话。带日期的旧聊天、记忆总结和工具返回的文字用来补充当前问题。不要把旧聊天说成用户刚说过，也不要跳去回答旧问题。' +
       (correctingOldTopic ? ' 用户正在纠正串话。承认接错后，回到眼前的话题；不确定在问什么就问一句，别猜用户还说了别的话。' : '') +
       (question.trim() ? '\n本轮用户的文字如下（多条消息按发送顺序）：\n' + question.trim().slice(-600) : '') : '';
-    if (replyFocus) rules.push({ role: 'system', content: replyFocus });
+    var dateFocus = importantDates ? importantDateFocus(importantDates) : '';
+    if (importantDates) rules.push({ role: 'system', content: promptBlock('纪念日规则', fillMacros(importantDateRule(importantDates), replyChar)) });
+    var focus = [replyFocus, dateFocus].filter(Boolean).join('\n');
+    if (focus) rules.push({ role: 'system', content: promptBlock('本轮重点', fillMacros(focus, replyChar)) });
     var replyTools = records.some(function(record) { return record.tool; }) && !/重新|最新|现在.*查/.test(question) ? [] : mcpToolsForTurn(mcpTools, question);
     var offeredTools = new Set(replyTools.map(function(tool) { return tool.name; }));
     var options = {
@@ -703,8 +739,14 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
       onFailure(err, cfg);
       return;
     }
-    // 已收到的部分内容保留下来；手动停止时不显示错误
-    var added = aiText ? deliver(aiText) : (typing.row.remove(), clearPreview(), []);
+    // 请求中断时可以保留已收到的正文。处理回复本身出错时，同一份内容不能再写一次。
+    var added = [];
+    if (!deliveryStarted && aiText.trim()) {
+      try { added = deliver(aiText); }
+      catch (displayError) { err = displayError; }
+    }
+    typing.row.remove();
+    clearPreview();
     if (err.name !== 'AbortError') showReplyError(err);
     if (onDone) onDone(added);
   });

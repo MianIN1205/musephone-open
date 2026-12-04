@@ -93,6 +93,25 @@ function scenePrompt(isDrama) {
     : '【在哪个窗口】你和{{user}}在聊天窗口：你们在不同的次元，隔着小手机的屏幕聊天。按系统提示词里「聊天窗口」那部分来。';
 }
 
+function getSystemPrompt() { return sysPromptTA.value.trim(); }
+
+var promptPreviewList = document.getElementById('promptPreviewList');
+function sizePromptPreviewSections() {
+  var sections = Array.from(promptPreviewList.children);
+  var expanded = sections.filter(function(section) { return section.open; }).length;
+  promptPreviewList.parentElement.classList.toggle('pp-overview', !expanded);
+  if (!expanded || !promptPreviewList.clientHeight) return;
+  var gap = parseFloat(getComputedStyle(promptPreviewList).rowGap) || 0;
+  var available = promptPreviewList.clientHeight - gap * (sections.length - 1);
+  sections.forEach(function(section) {
+    var heading = section.firstElementChild;
+    available -= heading.offsetHeight + section.offsetHeight - section.clientHeight;
+  });
+  promptPreviewList.style.setProperty('--pp-section-max-height', Math.max(36, Math.floor(available / expanded)) + 'px');
+}
+if (typeof ResizeObserver === 'function') new ResizeObserver(sizePromptPreviewSections).observe(promptPreviewList);
+else window.addEventListener('resize', sizePromptPreviewSections);
+
 // 预览「加号 → 提示词」打开时所在的窗口。
 function openPromptPreview() {
   var idx = openingChatCharIdx, char = charList[idx];
@@ -131,6 +150,8 @@ function ppHeads(text) {
 function ppName(m, text) {
   if (m.previewMedia && m.previewMedia.title) return m.previewMedia.title;
   if (m.previewLabel) return m.previewLabel;
+  var section = String(text || '').match(/^<([^<>\n]+)>\n/);
+  if (section) return section[1];
   if (String(text || '').indexOf('需要发给对方可完整复制的长文本') === 0) return '长文本和文件';
   var heads = ppHeads(text);
   if (!heads.length) return m.role === 'user' ? '你' : '说明';
@@ -154,15 +175,92 @@ function ppStripHead(name, text) {
   return body;
 }
 function ppOneLine(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+function renderPromptPreviewItem(item) {
+  var m = item.message, text = item.text, media = m.previewMedia;
+  var inHist = m.previewZone === 'history', insert = item.insert;
+  var badgeText = item.badgeText, tokens = item.tokens;
+  var name = insert ? ('插在这里 · ' + (m.previewLabel || ppName(m, text))) : (inHist ? '' : ppName(m, text));
+  var shown = inHist && !insert ? text : ppStripHead(name, media && media.detail ? media.detail : text);
+  if (media && media.detail && !inHist) shown = media.detail;
+  var lines = String(shown || '').split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+  var one = ppOneLine(lines.join(' '));
+  var who = '';
+  if (inHist && !insert) {
+    if (m.role === 'user') who = '你';
+    else {
+      var nm = text.match(/^([^：:\n]{1,12})[：:]/);
+      who = nm ? nm[1] : 'TA';
+    }
+  }
+  if (!m.previewNote && text.indexOf('【记忆总结】') === 0) m.previewNote = '这是更早的聊天收成的一段总结，在记录前面读。不是按最近的话一条条想起来的。';
+  // 标题代替正文时，保留展开入口查看原文。
+  var fold = !!(m.previewNote || insert || lines.length > 1 || one.length > 28 ||
+    (name && one && name !== one) || (media && media.detail && media.detail !== one));
+  var box = document.createElement(fold ? 'details' : 'div');
+  box.className = 'prompt-preview-item role-' + m.role + (insert ? ' pp-insert' : '') + (fold ? '' : ' pp-line');
+  var head = document.createElement(fold ? 'summary' : 'div');
+  head.className = 'pp-item-head';
+  if (who) {
+    var whoEl = document.createElement('span');
+    whoEl.className = 'pp-who';
+    whoEl.textContent = who;
+    head.append(whoEl);
+  }
+  var clip = lines[0] || one || '（空）';
+  if (inHist && !insert && who && who !== '你' && who !== 'TA') clip = clip.replace(new RegExp('^' + who.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[：:]\\s*'), '');
+  var title = document.createElement('span');
+  title.className = 'pp-heads';
+  title.textContent = name || clip;
+  head.append(title);
+  if (badgeText) {
+    var badge = document.createElement('span');
+    badge.className = 'pp-depth';
+    badge.textContent = badgeText;
+    head.append(badge);
+  }
+  if (insert) {
+    var depth = document.createElement('span');
+    depth.className = 'pp-depth';
+    depth.textContent = '深度 ' + m.promptDepth;
+    head.append(depth);
+  }
+  var count = document.createElement('span');
+  count.className = 'pp-tk';
+  count.textContent = tokens.toLocaleString();
+  head.append(count);
+  box.appendChild(head);
+  if (fold) {
+    var body = document.createElement('div');
+    body.className = 'prompt-preview-text';
+    if (m.previewNote) {
+      var read = document.createElement('div');
+      read.className = 'pp-read';
+      read.textContent = m.previewNote;
+      body.appendChild(read);
+    }
+    var raw = document.createElement('div');
+    raw.textContent = (media && media.detail && inHist) ? (text + (media.detail ? '\n' + media.detail : '')) : (shown || text);
+    body.appendChild(raw);
+    box.appendChild(body);
+  }
+  return box;
+}
 function renderPromptPreview(idx, char, drama) {
   var list = document.getElementById('promptPreviewList'), totalEl = document.getElementById('promptPreviewTotal'), msgs;
   list.replaceChildren();
+  list.parentElement.classList.add('pp-overview');
   list.scrollTop = 0;
   totalEl.textContent = '';
   var historySource = drama ? getDramaHistory(idx) : getChatHistory(idx);
   var lastRequest = lastChatRequestMedia.get(historySource);
   try {
     var format = [].concat(drama ? dramaFormatRules(char) : chatFormatRules(char), cotRules(drama, char));
+    if (!drama && !char.isGroup) {
+      var importantDates = importantDateContext(char, historySource);
+      format.push({ role: 'system', content: promptBlock('纪念日规则', fillMacros(importantDateRule(importantDates), char)) });
+      var dateFocus = importantDateFocus(importantDates);
+      if (dateFocus) format.push({ role: 'system', content: promptBlock('本轮重点', fillMacros(dateFocus, char)) });
+    }
     msgs = buildMsgs(idx, historySource, null, true)
       .concat(format.map(function(m) {
         var raw = partsText(m.content);
@@ -170,7 +268,12 @@ function renderPromptPreview(idx, char, drama) {
       }));
   } catch (e) { list.textContent = '无法预览提示词：' + e.message; return; }
   var caps = llmCaps(getApiCfg(char));
-  var slots = { before: [], history: [], after: [] }, total = 0, historyCount = 0;
+  var slots = {
+    before: { items: [], tokens: 0 },
+    history: { items: [], tokens: 0 },
+    after: { items: [], tokens: 0 }
+  };
+  var total = 0, historyCount = 0;
   msgs.forEach(function(m) {
     var content = llmMediaContent(m.content, caps);
     var text = partsText(content), media = m.previewMedia, badgeText = media && media.badge;
@@ -184,93 +287,39 @@ function renderPromptPreview(idx, char, drama) {
     var inHist = m.previewZone === 'history';
     var insert = inHist && m.promptDepth !== undefined;
     if (inHist && !insert) historyCount++;
-    var name = insert ? ('插在这里 · ' + (m.previewLabel || ppName(m, text))) : (inHist ? '' : ppName(m, text));
-    var shown = inHist && !insert ? text : ppStripHead(name, media && media.detail ? media.detail : text);
-    if (media && media.detail && !inHist) shown = media.detail;
-    var lines = String(shown || '').split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
-    var one = ppOneLine(lines.join(' '));
-    var who = '';
-    if (inHist && !insert) {
-      if (m.role === 'user') who = '你';
-      else {
-        var nm = text.match(/^([^：:\n]{1,12})[：:]/);
-        who = nm ? nm[1] : 'TA';
-      }
-    }
-    if (!m.previewNote && text.indexOf('【记忆总结】') === 0) m.previewNote = '这是更早的聊天收成的一段总结，在记录前面读。不是按最近的话一条条想起来的。';
-    // 一行就能看完的，不再做成展开（展开里还是同一句）
-    var fold = !!(m.previewNote || insert || lines.length > 1 || one.length > 28 || (media && media.detail && media.detail !== one));
-    var box = document.createElement(fold ? 'details' : 'div');
-    box.className = 'prompt-preview-item role-' + m.role + (insert ? ' pp-insert' : '') + (fold ? '' : ' pp-line');
-    var head = document.createElement(fold ? 'summary' : 'div');
-    head.className = 'pp-item-head';
-    if (who) {
-      var whoEl = document.createElement('span');
-      whoEl.className = 'pp-who';
-      whoEl.textContent = who;
-      head.append(whoEl);
-    }
-    var clip = lines[0] || one || '（空）';
-    if (inHist && !insert && who && who !== '你' && who !== 'TA') clip = clip.replace(new RegExp('^' + who.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[：:]\\s*'), '');
-    var title = document.createElement('span');
-    title.className = 'pp-heads';
-    title.textContent = name || clip;
-    head.append(title);
-    if (badgeText) {
-      var badge = document.createElement('span');
-      badge.className = 'pp-depth';
-      badge.textContent = badgeText;
-      head.append(badge);
-    }
-    if (insert) {
-      var depth = document.createElement('span');
-      depth.className = 'pp-depth';
-      depth.textContent = '深度 ' + m.promptDepth;
-      head.append(depth);
-    }
-    var count = document.createElement('span');
-    count.className = 'pp-tk';
-    count.textContent = tokens.toLocaleString();
-    head.append(count);
-    box.appendChild(head);
-    if (fold) {
-      var body = document.createElement('div');
-      body.className = 'prompt-preview-text';
-      if (m.previewNote) {
-        var read = document.createElement('div');
-        read.className = 'pp-read';
-        read.textContent = m.previewNote;
-        body.appendChild(read);
-      }
-      var raw = document.createElement('div');
-      raw.textContent = (media && media.detail && inHist) ? (text + (media.detail ? '\n' + media.detail : '')) : (shown || text);
-      body.appendChild(raw);
-      box.appendChild(body);
-    }
-    slots[m.previewZone || 'before'].push(box);
+    var slot = slots[m.previewZone || 'before'];
+    slot.tokens += tokens;
+    slot.items.push({ message: m, text: text, badgeText: badgeText, tokens: tokens, insert: insert });
   });
   [
-    ['before', '1 · 先读', '人设、记忆、世界书、现在的情况。读完这些，才读下面的聊天。'],
-    ['history', '2 · 聊天记录', '这次带上的原话，上面旧、下面新。更早的已经收进上面的总结或记忆。标着「插在这里」的，是按深度放进记录中间的。'],
-    ['after', '3 · 最后读', '写法和回复格式，离这次回复最近。']
+    ['before', '1 · 先读'],
+    ['history', '2 · 聊天记录'],
+    ['after', '3 · 最后读']
   ].forEach(function(pair) {
-    var history = pair[0] === 'history', items = slots[pair[0]];
-    var section = document.createElement(history ? 'details' : 'section');
-    section.className = 'pp-section' + (history ? ' pp-history' : '');
-    var heading = document.createElement(history ? 'summary' : 'div');
+    var history = pair[0] === 'history', slot = slots[pair[0]], items = slot.items;
+    var section = document.createElement('details');
+    section.className = 'pp-section';
+    var heading = document.createElement('summary');
     heading.className = 'pp-section-title';
-    heading.textContent = pair[1] + (history ? ' · ' + historyCount + ' 条' : ' · ' + items.length + ' 段');
+    var label = document.createElement('span');
+    label.textContent = pair[1];
+    var stats = document.createElement('span');
+    stats.className = 'pp-section-stats';
+    stats.textContent = (history ? historyCount.toLocaleString() + ' 条' : items.length + ' 段') +
+      ' · ' + slot.tokens.toLocaleString() + ' Token';
+    heading.append(label, stats);
     section.appendChild(heading);
-    var note = document.createElement('p');
-    note.className = 'pp-sec-note';
-    note.textContent = pair[2] + (pair[0] === 'before' && char.isGroup ? '群聊不读每个人自己的记忆库。' : '');
-    section.appendChild(note);
+    var scroll = document.createElement('div');
+    scroll.className = 'pp-section-body';
+    scroll.tabIndex = 0;
+    scroll.setAttribute('role', 'region');
+    scroll.setAttribute('aria-label', pair[1]);
     if (history && lastRequest) {
       var receipt = document.createElement('p');
       receipt.className = 'pp-media-hint pp-media-receipt';
       receipt.textContent = new Date(lastRequest.time).toLocaleTimeString('zh-CN', { hour12: false }) +
         ' 最近一次请求 · 原图 ' + lastRequest.counts.images + ' 张 · 原音 ' + lastRequest.counts.audio + ' 条';
-      section.appendChild(receipt);
+      scroll.appendChild(receipt);
     }
     if (history && msgs.some(function(m) { return m.previewMedia || Array.isArray(m.content); })) {
       var guide = document.createElement('p');
@@ -278,33 +327,26 @@ function renderPromptPreview(idx, char, drama) {
       guide.textContent = char.isGroup
         ? '群聊附件按当前配置预估。成员各用自己的模型时，附件以各自接口支持为准。'
         : '原件随本轮新消息发送。旧附件默认带描述或转写，引用和回查可重新附上原件。接口兼容或音频处理失败时可能改用文字。';
-      section.appendChild(guide);
+      scroll.appendChild(guide);
     }
-    if (history && items.length) {
-      var scroll = document.createElement('div');
-      scroll.className = 'pp-history-scroll';
-      scroll.tabIndex = 0;
-      scroll.setAttribute('role', 'region');
-      scroll.setAttribute('aria-label', '聊天记录，从旧到新');
-      scroll.append(...items);
-      section.appendChild(scroll);
-      section.addEventListener('toggle', function() {
-        if (!section.open) return;
-        scroll.scrollTop = scroll.scrollHeight;
-        var visible = list.getBoundingClientRect();
-        var bounds = section.getBoundingClientRect();
-        if (bounds.bottom > visible.bottom) {
-          list.scrollTop += Math.min(bounds.bottom - visible.bottom, Math.max(0, bounds.top - visible.top));
-        }
-      });
-    } else if (items.length) {
-      section.append(...items);
-    } else if (!history) {
+    if (!items.length) {
       var none = document.createElement('p');
       none.className = 'pp-sec-note';
       none.textContent = '这次没有';
-      section.appendChild(none);
+      scroll.appendChild(none);
     }
+    section.appendChild(scroll);
+    var populated = false;
+    section.addEventListener('toggle', function() {
+      if (section.open && !populated) {
+        var fragment = document.createDocumentFragment();
+        items.forEach(function(item) { fragment.appendChild(renderPromptPreviewItem(item)); });
+        scroll.appendChild(fragment);
+        populated = true;
+      }
+      sizePromptPreviewSections();
+      if (section.open && history) scroll.scrollTop = scroll.scrollHeight;
+    });
     list.appendChild(section);
   });
   totalEl.textContent = '约 ' + total.toLocaleString() + ' Token · 按文字估算';

@@ -32,6 +32,21 @@ function syncDefaultMphoneLayout() {
 if (mphoneFullViewport.addEventListener) mphoneFullViewport.addEventListener('change', syncDefaultMphoneLayout);
 else mphoneFullViewport.addListener(syncDefaultMphoneLayout);
 
+var phoneScaleSlider = document.getElementById('phoneScale');
+var phoneScaleValue = document.getElementById('phoneScaleValue');
+function applyPhoneScale(value) {
+  var scale = Math.min(110, Math.max(90, Math.round((Number(value) || 100) / 5) * 5));
+  document.querySelector('.phone').style.setProperty('--phone-ui-scale', scale / 100);
+  phoneScaleSlider.value = scale;
+  phoneScaleValue.textContent = scale + '%';
+}
+applyPhoneScale(mphoneStore.load('mphone_ui_scale', 100));
+phoneScaleSlider.addEventListener('input', function() { phoneScaleValue.textContent = this.value + '%'; });
+phoneScaleSlider.addEventListener('change', function() {
+  applyPhoneScale(this.value);
+  mphoneStore.save('mphone_ui_scale', Number(this.value));
+});
+
 // 聊天和剧情共用「请求回复」按钮的图标。
 var replyButtonEmoji = '❄️';
 (function() {
@@ -433,7 +448,7 @@ document.getElementById('globalCssApplyBtn').addEventListener('click', function(
 });
 
 // =============================================
-// 系统顶栏颜色：跟随最上层界面的 CSS 变量 --system-bar-color（写在 theme-color 里，安卓顶栏用这个颜色）
+// 系统顶栏颜色：跟随当前页面顶部的颜色，或者使用用户选定的色值。
 // 切换界面、改全局 / 角色 CSS 后都会重新取
 // =============================================
 var themeColorMeta = document.querySelector('meta[name="theme-color"]');
@@ -460,14 +475,113 @@ function darkenForWhiteText(c) {
   for (var i = 0; i < 30 && colorLum(rgb) > 0.3; i++) rgb = rgb.map(function(v) { return Math.round(v * 0.9); });
   return 'rgb(' + rgb.join(',') + ')';
 }
-function updateSystemBarColor() {
+var sysBarColorInput = document.getElementById('sysBarColor');
+var sysBarFollow = document.getElementById('sysBarFollow');
+var sysBarCustom = document.getElementById('sysBarCustom');
+var sysBarSwitch = sysBarFollow.parentElement;
+var savedSysBarColor = mphoneStore.load('mphone_sysbar_color', '');
+var sysBarMode = mphoneStore.load('mphone_sysbar_mode', savedSysBarColor ? 'custom' : 'follow');
+var topColorCanvas = document.createElement('canvas');
+topColorCanvas.width = topColorCanvas.height = 1;
+var topColorContext = topColorCanvas.getContext('2d', { willReadFrequently: true });
+
+// 桌面壁纸按居中 cover 显示，取可见画面顶部的一条色带。
+var wallpaperTopSample = null;
+function wallpaperTopColor(phone) {
+  var background = getComputedStyle(phone).backgroundImage;
+  var match = background.match(/^url\((?:"([^"]*)"|'([^']*)'|([^)]*))\)$/);
+  if (!match) {
+    wallpaperTopSample = null;
+    return '';
+  }
+  var src = match[1] || match[2] || match[3];
+  if (!wallpaperTopSample || wallpaperTopSample.src !== src) {
+    var current = { src: src, image: new Image(), ready: false, ratio: 0, color: '' };
+    wallpaperTopSample = current;
+    current.image.crossOrigin = 'anonymous';
+    current.image.onload = function() {
+      if (wallpaperTopSample !== current) return;
+      current.ready = true;
+      scheduleSystemBarColor();
+    };
+    current.image.src = src;
+  }
+  var sample = wallpaperTopSample;
+  if (!sample.ready || !phone.clientWidth || !phone.clientHeight) return '';
+  var ratio = phone.clientWidth / phone.clientHeight;
+  if (sample.ratio === ratio) return sample.color;
+  sample.ratio = ratio;
+
+  var image = sample.image;
+  var width = Math.min(image.naturalWidth, image.naturalHeight * ratio);
+  var height = width / ratio;
+  var left = (image.naturalWidth - width) / 2;
+  var top = (image.naturalHeight - height) / 2;
+  var canvas = document.createElement('canvas');
+  canvas.width = 24;
+  canvas.height = 4;
+  var ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || !width || !height) return '';
+  try {
+    ctx.drawImage(image, left + width * 0.1, top, width * 0.8, height * 0.09, 0, 0, canvas.width, canvas.height);
+    var pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    var red = 0, green = 0, blue = 0, weight = 0;
+    for (var i = 0; i < pixels.length; i += 4) {
+      var alpha = pixels[i + 3];
+      red += pixels[i] * alpha;
+      green += pixels[i + 1] * alpha;
+      blue += pixels[i + 2] * alpha;
+      weight += alpha;
+    }
+    sample.color = weight ? 'rgb(' + [red, green, blue].map(function(channel) {
+      return Math.round(channel / weight);
+    }).join(',') + ')' : '';
+  } catch (_) {
+    sample.color = '';
+  }
+  return sample.color;
+}
+
+function windowTopColor() {
+  var phone = document.querySelector('.phone');
   var screens = document.querySelectorAll('.app-screen.active, .settings-screen.active');
-  var el = screens.length ? screens[screens.length - 1] : document.documentElement;
-  var c = getComputedStyle(el).getPropertyValue('--system-bar-color').trim();
-  if (!c) return;
+  var screen = phone, topZ = -Infinity;
+  screens.forEach(function(candidate) {
+    var z = Number(getComputedStyle(candidate).zIndex) || 0;
+    if (z < topZ) return;
+    topZ = z;
+    screen = candidate;
+  });
+  var nav = screen.querySelector(':scope > .settings-nav');
+  var explicit = getComputedStyle(nav || screen).getPropertyValue('--system-bar-color').trim();
+  if (explicit && CSS.supports('color', explicit)) return explicit;
+  var wallpaperColor = screen === phone ? wallpaperTopColor(phone) : '';
+  if (wallpaperColor) return wallpaperColor;
+  if (!topColorContext) return getComputedStyle(screen).backgroundColor;
+
+  // 合成透明标题栏与页面底色。纯图片壁纸沿用下面的颜色层。
+  topColorContext.fillStyle = '#fff';
+  topColorContext.fillRect(0, 0, 1, 1);
+  (screen === phone ? [phone] : [phone, screen, nav]).filter(Boolean).forEach(function(layer) {
+    var style = getComputedStyle(layer);
+    topColorContext.fillStyle = style.backgroundColor;
+    topColorContext.fillRect(0, 0, 1, 1);
+    var image = style.backgroundImage;
+    if (image.indexOf('linear-gradient(') !== 0) return;
+    var stops = image.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/gi);
+    if (!stops || !stops.length) return;
+    var fromBottom = /^linear-gradient\((?:to top\b|0deg\b)/.test(image);
+    topColorContext.fillStyle = stops[fromBottom ? stops.length - 1 : 0];
+    topColorContext.fillRect(0, 0, 1, 1);
+  });
+  var pixel = topColorContext.getImageData(0, 0, 1, 1).data;
+  return 'rgb(' + pixel[0] + ',' + pixel[1] + ',' + pixel[2] + ')';
+}
+
+function updateSystemBarColor() {
+  var c = sysBarMode === 'custom' ? sysBarColorInput.value : windowTopColor();
   if (iosWhiteStatusText()) c = darkenForWhiteText(c);
   if (themeColorMeta.getAttribute('content') !== c) themeColorMeta.setAttribute('content', c);
-  // 全屏时系统状态栏、底部操作条后面露出的那一条也用这个颜色
   document.documentElement.style.setProperty('--app-top-color', c);
 }
 var systemBarRaf = 0;
@@ -477,23 +591,44 @@ function scheduleSystemBarColor() {
 }
 new MutationObserver(scheduleSystemBarColor).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
 new MutationObserver(scheduleSystemBarColor).observe(document.head, { subtree: true, childList: true, characterData: true });
-updateSystemBarColor();
-
-// 外观里选的系统顶栏颜色（默认白色）；某个界面在 CSS 里单独写了 --system-bar-color 的，那个界面仍以 CSS 为准
-var sysBarColorInput = document.getElementById('sysBarColor');
-function applySysBarColor(c) {
-  document.documentElement.style.setProperty('--system-bar-color', c || '#FFFFFF');
-  sysBarColorInput.value = (c || '#ffffff').toLowerCase();
-  scheduleSystemBarColor();
+new MutationObserver(scheduleSystemBarColor).observe(phoneEl, { attributes: true, attributeFilter: ['style'] });
+if (typeof ResizeObserver === 'function') new ResizeObserver(scheduleSystemBarColor).observe(phoneEl);
+else window.addEventListener('resize', scheduleSystemBarColor);
+function setSysBarMode(mode) {
+  sysBarMode = mode === 'custom' ? 'custom' : 'follow';
+  var isCustom = sysBarMode === 'custom';
+  sysBarColorInput.hidden = !isCustom;
+  sysBarFollow.setAttribute('aria-pressed', String(!isCustom));
+  sysBarCustom.setAttribute('aria-pressed', String(isCustom));
+  sysBarSwitch.classList.toggle('is-custom', isCustom);
+  updateSystemBarColor();
 }
-applySysBarColor(mphoneStore.load('mphone_sysbar_color', ''));
+if (/^#[0-9a-f]{6}$/i.test(savedSysBarColor)) sysBarColorInput.value = savedSysBarColor;
+setSysBarMode(sysBarMode);
+function saveSysBarMode(mode) {
+  setSysBarMode(mode);
+  mphoneStore.save('mphone_sysbar_mode', sysBarMode);
+}
+sysBarFollow.addEventListener('click', function() { saveSysBarMode('follow'); });
+sysBarCustom.addEventListener('click', function() { saveSysBarMode('custom'); });
+var sysBarSwipeStart = null;
+sysBarSwitch.addEventListener('touchstart', function(e) {
+  sysBarSwipeStart = e.touches.length === 1 ? e.touches[0] : null;
+}, { passive: true });
+sysBarSwitch.addEventListener('touchcancel', function() { sysBarSwipeStart = null; });
+sysBarSwitch.addEventListener('touchend', function(e) {
+  var start = sysBarSwipeStart;
+  sysBarSwipeStart = null;
+  var end = e.changedTouches[0];
+  if (!start || !end || start.identifier !== end.identifier) return;
+  var dx = end.clientX - start.clientX, dy = end.clientY - start.clientY;
+  if (Math.abs(dx) < 18 || Math.abs(dx) <= Math.abs(dy)) return;
+  if (e.cancelable) e.preventDefault();
+  saveSysBarMode(dx > 0 ? 'custom' : 'follow');
+}, { passive: false });
 sysBarColorInput.addEventListener('input', function() {
   mphoneStore.save('mphone_sysbar_color', this.value);
-  applySysBarColor(this.value);
-});
-document.getElementById('sysBarReset').addEventListener('click', function() {
-  mphoneStore.remove('mphone_sysbar_color');
-  applySysBarColor('');
+  updateSystemBarColor();
 });
 
 // 载入页开关（默认关，用户要的）：存在 localStorage，因为载入页在脚本加载前就要知道（index.html 开头那段）

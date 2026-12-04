@@ -17,12 +17,20 @@ document.getElementById('contactsNewBtn').addEventListener('click', function(e) 
 document.getElementById('contactsImportBtn').addEventListener('click', function(e) {
   e.stopPropagation();
   contactsAddPopup.classList.remove('open');
+  pickCharCard();
+});
+document.getElementById('charCardInBtn').addEventListener('click', pickCharCard);
+document.querySelectorAll('[data-card-pending]').forEach(function(button) {
+  button.addEventListener('click', function() { showToast('「' + button.textContent + '」功能还没开放'); });
+});
+
+function pickCharCard() {
   pickFile('.png,.json,.docx,.ee,.gz,image/png,application/json,application/gzip', function(file) {
     importCharFile(file)
       .then(function(draft) { if (!draft) return; openCharSetting(-1, draft); showToast('✓ 已读取，确认后点「保存」', 'success'); })
       .catch(function(err) { showToast('✗ ' + (err.message || '无法读取该文件'), 'error'); });
   });
-});
+}
 
 function importCharFile(file) {
   var name = file.name.toLowerCase();
@@ -184,10 +192,13 @@ function charAvatarPng(src) {
   });
 }
 document.getElementById('charCardOutBtn').addEventListener('click', function() {
-  if (editingCharIndex < 0) { showToast('请先保存角色', 'error'); return; }
+  if (editingCharIndex < 0) { showExportResult(false, '请先保存角色。'); return; }
   var c = charList[editingCharIndex], card = charToCard(c), json = JSON.stringify(card), name = (c.charAlias || c.charName || '角色').replace(/[\\/:*?"<>|]/g, '_');
   charAvatarPng(c.charAvatar).then(function(buf) {
     if (buf) return shareOrDownload(new Blob([pngWithCard(buf, json)], { type: 'image/png' }), name + '.png');
     return shareOrDownload(new Blob([JSON.stringify(card, null, 1)], { type: 'application/json' }), name + '.json');
-  }).then(function() { showToast('✓ 角色卡导出好了', 'success'); });
+  }).catch(function(err) {
+    console.warn('[Mphone] 导出角色卡失败', err);
+    showExportResult(false, '无法准备角色卡文件，请重试。');
+  });
 });

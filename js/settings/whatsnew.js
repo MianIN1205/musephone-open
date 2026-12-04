@@ -1,7 +1,7 @@
 // 眠花糖机 — 更新提示（用户要的），还有给小梦的「用户还没用过的玩法」；更新提示：第一次打开时一段整体介绍，之后每次更新弹一个小窗简单说说更新了什么，样子和备份提醒一样。
 // 能关、能「不再弹出更新通知」（设置 → 辅助功能里能再打开、能再看介绍）。只留最近几次的说明，不占地方。
 // 进度只记在这台手机的 localStorage：mphoneSeenV（看过哪一版）、mphoneNoteOff（不再弹出）
-// 每次推有用户看得到的变化时：在 WN_NOTES 最前面加一条（v 写 bump 之后的版本号，d 写日期「M月D日」），旧的超过 5 条就删掉
+// 公测只保留最新一版的更新内容。
 
 var WN_INTRO = [
   '眠花糖机 · Muse 是一台和角色们一起生活的小手机。',
@@ -12,17 +12,18 @@ var WN_INTRO = [
   '· 不懂的可以问消息列表最上面的 MianIN',
   '· 记得常备份：iPhone 删掉桌面图标会连数据一起清空'
 ];
-var WN_NOTES = [
-  { v: 207, d: '12月2日', items: ['修复部分显示 bug｜修复聊天底部偶发露出的角色选择窗，优化 iPhone Safari 弹出键盘时的资料编辑布局。','返回与通话｜侧滑先关当前弹窗，再退回上一页。全屏通话侧滑会收起，语音保留状态栏入口，视频保留浮窗。','启动与资料编辑｜小手机还在加载时，点桌面图标会显示「正在打开」，准备好后进入。修改资料时，键盘弹出后可以滚动中间表单，标题、取消和保存留在框内。','主动消息｜切到后台后，即使停在聊天室，也会按原排期检查。打开聊天看一眼不会重算间隔，临时发送失败会补试，报错也会标明来源。','备份与分享｜支持分别导出角色、API 预设、聊天记录和记忆，也可选择轻量或压缩备份。安卓桌面安装版增加了接收系统分享的入口，分享菜单是否显示还待真机验证。','聊天与日记｜新增外链卡片、网页正文读取和聊天内互动网页。HTML 和表情包去掉气泡外框，设置里可以选配副识图模型，日记也能导出长图。私聊提示词沿用原版。','见面｜新增 AR、StackChan 和 Live2D 入口。StackChan 设备配对和 Live2D 模型功能还在准备中。'] },
-];
+var WN_NOTES = [{ v: 220, items: [
+  "桌面与外观｜短屏桌面更整齐，组件随图标一起显示。外观可全局缩放，顶栏可跟随窗口。",
+  "聊天与截图｜长图带背景、时间、引用、语音和文件卡片。动描更简短，撤回可选 TA 能否看到原文。",
+  "动态｜右上角可看回复、点赞和 @。角色与 NPC 分开提醒，已读消息可跳回原处。",
+  "美化与导入｜聊天 CSS 可单独导入导出，美化支持 TXT、DOCX，状态栏可放大预览。",
+  "设置与备份｜新增休眠、聊天模型听写和当前版本，备份入口重新排布。",
+  "提示词与记忆｜提示词分段预览，聊天总结可编辑并看 Token。支持整理长记忆和日记、临近时提醒纪念日。"
+] }];
 
-// 好几次更新没看：合成一个，按日期排成时间线（同一天的放一起，新的在上面；用户要的，不一条条弹、也不只弹最后一次）
 function wnTimeline(notes) {
-  var out = [], last = null;
-  notes.forEach(function(n) {
-    if (n.d !== last) { if (out.length) out.push(''); out.push('【' + (n.d || '更新') + '】'); last = n.d; }
-    n.items.forEach(function(t) { out.push('· ' + t); });
-  });
+  var out = [];
+  notes.forEach(function(n) { n.items.forEach(function(t) { out.push('· ' + t); }); });
   return out;
 }
 function wnGet(k) { try { return mphoneLocal.getItem(k); } catch (_) { return null; } }
@@ -44,8 +45,7 @@ function wnShow(title, lines, okText, offText, onOff, onRead) {
   var off = ov.querySelector('.mine-acc-btn-close'), ok = ov.querySelector('.mine-acc-btn-add');
   off.textContent = offText; ok.textContent = okText;
   ok.addEventListener('click', function() { ov.remove(); if (onRead) onRead(); });
-  if (onRead) {
-    ov.classList.add('wn-update-overlay');
+  if (lines.some(function(line) { return line.indexOf('｜') >= 0; })) {
     content.replaceChildren();
     lines.forEach(function(line) {
       if (!line) return;
@@ -57,10 +57,13 @@ function wnShow(title, lines, okText, offText, onOff, onRead) {
         item.append(document.createTextNode('· '), heading, document.createTextNode('  ' + line.slice(split + 1)));
       } else {
         item.textContent = line;
-        if (line.startsWith('【')) item.className = 'wn-date';
+        if (line === '最近更新：') item.className = 'wn-date';
       }
       content.appendChild(item);
     });
+  }
+  if (onRead) {
+    ov.classList.add('wn-update-overlay');
     off.setAttribute('aria-label', '拒收TD，退订更新通知');
     var close = document.createElement('button');
     close.type = 'button';
@@ -116,7 +119,7 @@ onMphoneReady(function() {
     t.addEventListener('change', function() { wnSetEnabled(this.checked); });
   }
   if (b) b.addEventListener('click', function() {
-    wnShow('眠花糖机', WN_INTRO.concat(WN_NOTES.length ? ['', '最近更新：'].concat(wnTimeline(WN_NOTES)) : []), '确认', '关闭');
+    wnShow('眠花糖机 · v' + MPHONE_V, WN_INTRO.concat(WN_NOTES.length ? ['', '最近更新：'].concat(wnTimeline(WN_NOTES)) : []), '确认', '关闭');
   });
 })();
 

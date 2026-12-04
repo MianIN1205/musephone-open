@@ -43,17 +43,31 @@ function shareBackupFiles(json) {
   }
   return null;
 }
-function downloadBackup(file) {
-  downloadBlob(file.blob, file.name);
-  markLocalBackup();
-  showToast('✓ 已导出备份', 'success');
+async function downloadBackup(file) {
+  var saved = await downloadExport(file.blob, file.name);
+  if (saved && file.wholeBackup) markLocalBackup();
 }
 
 var backupExportOverlay = document.getElementById('backupExportOverlay');
 var pendingBackupFile = null;
 var backupScopeOverlay = document.getElementById('backupScopeOverlay');
+function offerBackupFile(file, wholeBackup) {
+  file.wholeBackup = wholeBackup;
+  var canShare = false;
+  if (typeof navigator.share === 'function' && typeof navigator.canShare === 'function') {
+    try {
+      var shareFile = new File([file.blob], file.name, { type: file.blob.type });
+      canShare = navigator.canShare({ files: [shareFile] });
+    } catch (_) { /* 当前浏览器无法共享这个文件。 */ }
+  }
+  if (!canShare) {
+    downloadBackup(file);
+    return;
+  }
+  pendingBackupFile = file;
+  backupExportOverlay.classList.add('open');
+}
 function openBackupExport() {
-  backupScopeOverlay.querySelector('[data-backup-mode="zip"]').hidden = typeof CompressionStream !== 'function';
   backupScopeOverlay.classList.add('open');
 }
 function closeBackupScope() { backupScopeOverlay.classList.remove('open'); }
@@ -63,21 +77,26 @@ backupScopeOverlay.querySelectorAll('[data-backup-mode]').forEach(function(btn) 
   btn.addEventListener('click', async function() {
     closeBackupScope();
     var mode = btn.dataset.backupMode;
+    if (mode === 'full') {
+      var canCompress = typeof CompressionStream === 'function';
+      openConfirm('完整备份', function() { exportWholeBackup(false, false); }, {
+        desc: '原件为 JSON。打包版为 JSON.GZ，保留同样的数据和附件。',
+        storageChoice: true,
+        okText: '原件',
+        alt: canCompress ? '打包' : '',
+        onAlt: function() { exportWholeBackup(false, true); }
+      });
+      return;
+    }
     try {
       if (Object.prototype.hasOwnProperty.call(BACKUP_SECTION_KEYS, mode)) {
         await exportBackupSection(mode);
         return;
       }
-      mphoneStore.flush();
-      var light = mode === 'light';
-      var file = await makeBackupFile(backupJson(light), light, null, mode === 'zip');
-      var shareFile = new File([file.blob], file.name, { type: file.blob.type });
-      if (!navigator.canShare || !navigator.canShare({ files: [shareFile] })) { downloadBackup(file); return; }
-      pendingBackupFile = file;
-      backupExportOverlay.classList.add('open');
+      await exportWholeBackup(true, false);
     } catch (err) {
       console.warn('[Mphone] 导出备份失败', err);
-      showToast('✗ 导出备份失败', 'error');
+      showExportResult(false, '无法准备备份文件，请重试。');
     }
   });
 });
@@ -86,13 +105,14 @@ document.getElementById('backupShareBtn').addEventListener('click', function() {
   var file = pendingBackupFile;
   pendingBackupFile = null;
   if (!file) return;
-  var shareFile = new File([file.blob], file.name, { type: file.blob.type });
-  navigator.share({ files: [shareFile], title: '眠花糖机备份' }).then(function() {
-    markLocalBackup();
-    showToast('✓ 已导出备份', 'success');
-  }, function(err) {
+  try {
+    var shareFile = new File([file.blob], file.name, { type: file.blob.type });
+    navigator.share({ files: [shareFile], title: '眠花糖机备份' }).catch(function(err) {
+      if (!err || err.name !== 'AbortError') downloadBackup(file);
+    });
+  } catch (err) {
     if (!err || err.name !== 'AbortError') downloadBackup(file);
-  });
+  }
 });
 document.getElementById('backupDownloadBtn').addEventListener('click', function() {
   backupExportOverlay.classList.remove('open');
@@ -206,7 +226,7 @@ function decryptBackup(text, pass) {
 function ghFetch(path, token, opts) {
   opts = opts || {};
   opts.headers = Object.assign({ Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' }, opts.headers || {});
-  return fetch('https://api.github.com' + path, opts).then(function(r) {
+  return mphoneApiFetch('https://api.github.com' + path, opts).then(function(r) {
     if (r.ok) return r.json();
     return r.json().catch(function() { return {}; }).then(function(j) {
       var msg = r.status === 401 ? '令牌不对或者过期了'
@@ -229,6 +249,10 @@ function findBackupGist(token) {
 
 var cloudBusy = false, cloudTimer = null;
 function cloudBackup(manual) {
+  if (mphoneIsSleeping()) {
+    if (manual) showToast(mphoneSleepError().message, 'plain');
+    return Promise.resolve(false);
+  }
   var c = cloudCreds();
   if (!c.token || !c.pass) {
     if (manual) showToast('先填好 GitHub 令牌和备份密码', 'error');
@@ -270,7 +294,7 @@ function cloudBackup(manual) {
 
 // 自动备份：有改动后等 2 分钟再备份（连着改只备份一次），两次之间至少隔半小时
 function scheduleCloudBackup() {
-  if (!backupMeta.cloudOn || cloudTimer) return;
+  if (mphoneIsSleeping() || !backupMeta.cloudOn || cloudTimer) return;
   var wait = Math.max(2 * 60000, backupMeta.lastCloud + 30 * 60000 - Date.now());
   cloudTimer = setTimeout(function() {
     cloudTimer = null;
@@ -278,6 +302,9 @@ function scheduleCloudBackup() {
   }, wait);
 }
 
+window.addEventListener('mphone-api-sleep-change', function() {
+  if (!mphoneIsSleeping() && backupMeta.lastChange > backupMeta.lastCloud) scheduleCloudBackup();
+});
 cloudOnInput.addEventListener('change', function() {
   var c = cloudCreds();
   if (this.checked && (!c.token || !c.pass)) {
@@ -302,7 +329,7 @@ document.getElementById('cloudRestore').addEventListener('click', function() {
       if (!f) throw new Error('这个 GitHub 账号里还没有小手机的备份');
       backupMeta.gistId = id;
       // 太大的文件接口只返回一部分，要去原始地址拿全文
-      return f.truncated ? fetch(f.raw_url).then(function(r) { return r.text(); }) : f.content;
+      return f.truncated ? mphoneApiFetch(f.raw_url).then(function(r) { return r.text(); }) : f.content;
     });
   }).then(function(text) {
     return decryptBackup(text, c.pass);
@@ -326,4 +353,192 @@ paintCloudStatus();
 onMphoneReady(function() {
   mphoneBootVisible.then(checkBackupRemind);
   if (backupMeta.cloudOn && backupMeta.lastChange > backupMeta.lastCloud) scheduleCloudBackup();
+});
+
+async function exportWholeBackup(light, compress) {
+  try {
+    await mphoneStore.flush();
+    offerBackupFile(await makeBackupFile(backupJson(light), light, null, compress), true);
+  } catch (err) {
+    console.warn('[Mphone] 导出整机备份失败', err);
+    showExportResult(false, '无法准备备份文件，请重试。');
+  }
+}
+
+function storageSnapshot() {
+  var data = Object.create(null);
+  mphoneStore.keys().forEach(function(key) { data[key] = mphoneStore.load(key, null); });
+  return data;
+}
+
+document.getElementById('dataReset').addEventListener('click', function() {
+  openConfirm('清空本机小手机？', function() {
+    openConfirm('确认清除全部本机数据？', async function() {
+      try {
+        await mphoneStore.replaceAll(Object.create(null));
+        // IndexedDB 清空后，旧版 localStorage 数据也不能在下次启动时迁回来。
+        mphoneLocal.keys().forEach(function(key) {
+          if (/^mphone(?:_|[A-Z])/.test(key)) mphoneLocal.removeItem(key);
+        });
+        location.reload();
+      } catch (error) {
+        console.warn('[Mphone] 清除数据失败', error);
+        showToast('✗ 清除数据失败', 'error');
+      }
+    }, { okText: '确认清除', desc: '本机聊天、角色、记忆、外观和连接配置将被清除。请先保存备份。' });
+  }, { okText: '继续', desc: '清除后，这台小手机将回到初始状态。' });
+});
+
+var APPEARANCE_BACKUP_KEYS = [
+  'mphone_wallpaper', 'mphone_wp_blur', 'mphone_desk_text', 'mphone_desk_avatar',
+  'mphone_desk_sign', 'mphone_desk_labels', 'mphone_desk_icons', 'mphone_desk_iconset',
+  'mphone_desk_icon_presets', 'mphone_font', 'mphone_font_size', 'mphone_font_presets',
+  'mphone_statusbar_on', 'mphone_statusbar_text', 'mphone_sysbar_color', 'mphone_sysbar_mode', 'mphone_ui_scale',
+  'mphone_fullscreen', 'mphone_reply_emoji', 'mphone_global_css', 'mphone_global_css_scope'
+];
+
+document.getElementById('appearanceExport').addEventListener('click', function() {
+  var data = Object.create(null);
+  APPEARANCE_BACKUP_KEYS.forEach(function(key) {
+    if (mphoneStore.load(key, undefined) !== undefined) data[key] = mphoneStore.load(key, null);
+  });
+  offerBackupFile({
+    blob: new Blob([JSON.stringify({ app: 'mphone', type: 'appearance', version: 1, data: data })],
+      { type: 'application/json' }),
+    name: '眠花糖机外观.json'
+  }, false);
+});
+
+document.getElementById('appearanceImport').addEventListener('click', function() {
+  pickFile('.json,application/json', async function(file) {
+    try {
+      var parsed = JSON.parse(await file.text());
+      if (!parsed || parsed.app !== 'mphone' || parsed.type !== 'appearance' ||
+          parsed.version !== 1 || !backupRecord(parsed.data)) throw new Error('外观文件格式不正确');
+      var keys = APPEARANCE_BACKUP_KEYS.filter(function(key) {
+        return Object.prototype.hasOwnProperty.call(parsed.data, key);
+      });
+      if (!keys.length) throw new Error('文件中没有外观配置');
+      openConfirm('导入外观？', function() {
+        var data = storageSnapshot();
+        keys.forEach(function(key) { data[key] = parsed.data[key]; });
+        restoreFullBackup(data, '已导入外观');
+      }, { okText: '应用外观', desc: '应用文件中的桌面、图标、字体和全局美化设置。角色资料和聊天记录会保留。' });
+    } catch (error) {
+      showToast('✗ 文件无法读取或没有可导入的外观', 'error');
+    }
+  });
+});
+
+var STORAGE_MEDIA_HISTORIES = ['mphone_chat_histories', 'mphone_drama_histories'];
+var STORAGE_MEDIA_TYPE = /^data:(image\/(?:jpeg|png)|audio\/[^;,]+);base64,/i;
+
+async function compactStoredImage(source) {
+  var img = new Image();
+  img.src = source;
+  await img.decode();
+  var scale = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+  var canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/webp', 0.85);
+}
+
+async function compactStoredAudio(source) {
+  var Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Offline) return source;
+  var rate = 24000;
+  var encoded = await (await fetch(source)).arrayBuffer();
+  var originalSize = encoded.byteLength;
+  var decoded = await new Offline(1, 1, rate).decodeAudioData(encoded);
+  var frames = Math.ceil(decoded.duration * rate);
+  if (!frames || frames * 2 + 44 >= originalSize) return source;
+  var context = new Offline(1, frames, rate);
+  var input = context.createBufferSource();
+  input.buffer = decoded;
+  input.connect(context.destination);
+  input.start();
+  var pcm = (await context.startRendering()).getChannelData(0);
+  var wav = new ArrayBuffer(44 + pcm.length * 2);
+  var view = new DataView(wav);
+  view.setUint32(0, 0x52494646);
+  view.setUint32(4, wav.byteLength - 8, true);
+  view.setUint32(8, 0x57415645);
+  view.setUint32(12, 0x666d7420);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint32(36, 0x64617461);
+  view.setUint32(40, pcm.length * 2, true);
+  for (var i = 0; i < pcm.length; i++) {
+    view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 32767, true);
+  }
+  return 'data:audio/wav;base64,' + bufToB64(wav);
+}
+
+var dataCompressButton = document.getElementById('dataCompress');
+var dataCompressStatus = document.getElementById('dataCompressStatus');
+
+async function previewStorageCompression() {
+  var media = new Map();
+  var compacted = new Map();
+  dataCompressButton.disabled = true;
+  dataCompressStatus.hidden = false;
+  try {
+    STORAGE_MEDIA_HISTORIES.forEach(function(key) {
+      JSON.stringify(mphoneStore.load(key, {}), function(_, value) {
+        var match = typeof value === 'string' && value.length >= 64 * 1024 && value.match(STORAGE_MEDIA_TYPE);
+        if (match) media.set(value, match[1].toLowerCase().startsWith('image/'));
+        return value;
+      });
+    });
+    var processed = 0;
+    var saved = 0;
+    for (var [source, isImage] of media) {
+      dataCompressStatus.textContent = '检查附件 ' + (++processed) + ' / ' + media.size;
+      try {
+        var result = await (isImage ? compactStoredImage(source) : compactStoredAudio(source));
+        if (result.length < source.length) {
+          compacted.set(source, result);
+          saved += source.length - result.length;
+        }
+      } catch (_) {
+        // 浏览器不支持的格式、无法解码的媒体保留原件。
+      }
+    }
+    if (!compacted.size) {
+      showToast('没有找到可缩小的本地附件', 'plain');
+      return;
+    }
+    openConfirm('保存压缩后的媒体？', function() {
+      var data = storageSnapshot();
+      STORAGE_MEDIA_HISTORIES.forEach(function(key) {
+        if (Object.prototype.hasOwnProperty.call(data, key)) {
+          data[key] = JSON.parse(JSON.stringify(data[key], function(_, value) {
+            return compacted.get(value) || value;
+          }));
+        }
+      });
+      restoreFullBackup(data, '媒体已压缩');
+    }, { okText: '保存压缩结果', desc: '找到 ' + compacted.size + ' 个可缩小的附件，预计节省约 ' +
+      (saved / 1024).toFixed(0) + ' KB。压缩会降低图片分辨率或语音采样率，消息和附件仍可查看或播放。' });
+  } catch (error) {
+    console.warn('[Mphone] 压缩媒体失败', error);
+    showToast('✗ 压缩失败', 'error');
+  } finally {
+    dataCompressButton.disabled = false;
+    dataCompressStatus.hidden = true;
+  }
+}
+
+dataCompressButton.addEventListener('click', function() {
+  openConfirm('压缩图片和语音？', previewStorageCompression, {
+    okText: '检查可压缩附件',
+    desc: '检查聊天和剧情里保存在本机的图片与语音。确认保存后，仅替换能缩小的附件。'
+  });
 });

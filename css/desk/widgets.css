@@ -2,11 +2,14 @@
 
 /* =============================================
    桌面网格 + 小组件（长按桌面编辑）
-   网格左右各缩进到和程序坞图标同一条线上（31px），4 列的中心正好对着程序坞的 4 个图标；
-   格子边长 --desk-cell 由脚本按宽度算，图标 50px
+   网格和程序坞图标共用左右边距，4 列中心对齐；
+   短屏优先将行高限制在可用空间内。
    ============================================= */
 .desktop-apps.desk-grid {
-  display: grid; grid-template-columns: repeat(4, 1fr); grid-auto-rows: var(--desk-cell, 73.5px);
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: var(--desk-cell, 73.5px);
   row-gap: 0; column-gap: 0; padding: 0; margin: 18px 11px 0;
   justify-items: stretch; align-items: stretch; position: relative;
 }
@@ -14,7 +17,7 @@
 .desk-grid > .dock-item { justify-content: flex-start; align-items: center; touch-action: none; padding-top: calc((var(--desk-cell, 73.5px) - 69px) / 2); }
 .desk-grid .dock-label { line-height: 14px; }
 /* 小组件排好之前先不显示，排好后淡入 */
-.desktop-apps.desk-grid { transition: opacity 0.25s ease; }
+.desktop-apps.desk-grid { transition: opacity 0.15s ease; }
 .desktop-apps.desk-grid:not(.desk-ready) { opacity: 0; }
 
 /* 小组件占 2×2：面板左右和两边图标的外沿对齐，上沿对齐第一行图标，下沿对齐第二行图标；底下是名字，和图标名字在同一行 */
@@ -74,6 +77,16 @@
 .widget-num { display: flex; align-items: baseline; gap: 2px; line-height: 1.05; color: #c0506a; white-space: nowrap; }
 .widget-num b { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.5px; }
 .widget-num small { font-size: 10.5px; font-weight: 600; opacity: 0.8; }
+.desk-grid .widget-face.type-anniv:not(.style-image) {
+  padding-block: clamp(3px, calc((var(--face) - 100px) / 3), 11px);
+}
+.desk-grid .widget-face.type-anniv .widget-title { flex-shrink: 0; line-height: 13px; }
+.desk-grid .widget-pair .widget-av {
+  width: clamp(18px, calc(var(--face) - 66px), 40px) !important;
+  height: clamp(18px, calc(var(--face) - 66px), 40px) !important;
+}
+.desk-grid .type-anniv .widget-emoji { font-size: clamp(18px, calc(var(--face) - 63px), 36px); }
+.desk-grid .type-anniv .widget-num b { font-size: clamp(18px, calc(var(--face) - 63px), 26px); }
 .style-image .widget-title { text-align: left; opacity: 0.92; }
 .style-image .widget-num { color: #fff; }
 /* 玻璃底：字带一点白色光晕，换了壁纸也看得清；调过「桌面文字」时跟着变 */
@@ -86,9 +99,11 @@
 .desktop.editing .desk-grid > .dock-item .dock-icon { outline: 1.5px dashed rgba(208,88,88,0.45); outline-offset: 3px; }
 /* 编辑时每个格子中间一个小点，看得出区域划分 */
 .desktop.editing .desk-grid {
+  min-height: calc(var(--desk-rows, 6) * var(--desk-cell, 73.5px));
   background-image: radial-gradient(circle, rgba(208,88,88,0.28) 1.6px, transparent 2px);
-  background-size: var(--desk-cell, 73.5px) var(--desk-cell, 73.5px);
+  background-size: 25% var(--desk-cell, 73.5px);
 }
+.desk-hold-ready { opacity: 0.72; }
 .desk-dragging { opacity: 0.25; }
 .desk-ghost {
   z-index: 9999; pointer-events: none; opacity: 0.92; transform: scale(1.05);
@@ -97,8 +112,8 @@
 .desk-ghost.desk-widget { justify-content: flex-start; }
 .widget-remove {
   position: absolute; z-index: 3;
-  top: calc((var(--desk-cell, 73.5px) - 69px) / 2 - 7px);
-  left: calc((var(--desk-cell, 73.5px) - 50px) / 2 - 7px);
+  top: calc(max(0px, (var(--desk-cell, 73.5px) - var(--desk-fit-icon) - var(--desk-label-space)) / 2) - 7px);
+  left: calc((100% - var(--desk-widget-width)) / 2 - 7px);
   width: 22px; height: 22px; border-radius: 50%; border: none; padding: 0;
   background: rgba(60,50,55,0.72); color: #fff; font-size: 16px; line-height: 22px; cursor: pointer;
 }
@@ -119,7 +134,7 @@
   display: flex; justify-content: center; padding: 14px; border-radius: 16px;
   background: linear-gradient(135deg, #f7c9d4, #d9cdee);
 }
-.widget-preview-wrap .widget-face { pointer-events: none; }
+.widget-preview-wrap [data-widget-edit] { cursor: pointer; }
 
 /* 黑胶唱片（照用户给的参考图）：没有方框，圆形白色唱盘 + 黑胶 + 中间封面 + 右上角白色唱臂，不转 */
 .widget-face.type-vinyl { padding: 0; background: none !important; box-shadow: none; border: none; overflow: visible; }
