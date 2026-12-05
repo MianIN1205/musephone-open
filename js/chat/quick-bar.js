@@ -67,7 +67,12 @@ function renderQuickBar() {
   var qbDrama = typeof currentCrSubView !== 'undefined' && currentCrSubView === 'contacts';
   // 用到了几本：整本关联的 + 单独勾了条目的那几本（用户能在拓展栏里一条条勾）
   var wbCur = charWbOf(char, qbDrama), wbUsed = wbCur.folders.slice();
-  (typeof wbEntries !== 'undefined' ? wbEntries : []).forEach(function(e) { if (wbCur.ids.indexOf(e.id) >= 0 && wbUsed.indexOf(e.folderId || '') < 0) wbUsed.push(e.folderId || ''); });
+  var model = wbFollowModel(char);
+  wbEntries.forEach(function(e) {
+    if (e.system || (wbCur.ids.indexOf(e.id) < 0 && !wbFollowsModel(e, model))) return;
+    var folder = e.folderId || '';
+    if (wbUsed.indexOf(folder) < 0) wbUsed.push(folder);
+  });
   var nWb = wbUsed.length;
   var val = function(k, t) { crQuickBar.querySelector('[data-qb="' + k + '"] .cr-qb-val').textContent = t; };
   // 显示现在实际用的名字（用户要的）：跟着全局时写全局正在用的模型 / 预设，不写「跟随全局」
@@ -155,7 +160,7 @@ function applyStatusPresetToForm(p) {
   document.getElementById('statusCss').value = p.css || '';
   document.getElementById('statusFind').value = p.find || '';
   document.getElementById('statusRules').value = p.rules || '';
-  syncStatusRegexForm(true);
+  syncStatusRegexForm(true, 'edit');
 }
 statusPresetSelect.addEventListener('change', function() {
   var p = statusSelectedPreset();
@@ -216,7 +221,65 @@ statusPresetBox.refresh();
 // 导入酒馆正则状态栏（regex JSON，单个、数组、或者藏在预设 / 角色卡里的都认）：正则 + 美化 HTML 原样放进来，规则让用户自己贴
 // 状态栏只有一种写法：生成规则 + 匹配正则 + 美化 HTML。fold = true：刚填好表单（打开设置、套用预设、导入）时，
 // 旧的 {{}} 模板 / 只填字段的写法换算成新写法填进来（statusConvertTpl），短的框展开、长的代码框收起来
-function syncStatusRegexForm(fold) {
+var statusPreviewMode = 'applied';
+var statusSideHold = null;   // { applied, edit }：这次打开设置期间两边各留一份，退出才丢掉正在编辑的
+var statusSideSilent = false;
+var statusFormFromLook = false;
+function statusFieldSnap() {
+  var $ = function(id) { return document.getElementById(id); };
+  return { rules: $('statusRules').value, find: $('statusFind').value, tpl: $('statusTpl').value, css: $('statusCss').value, fields: $('statusFields').value };
+}
+function statusCopySnap(s) {
+  return { rules: s.rules, find: s.find, tpl: s.tpl, css: s.css, fields: s.fields };
+}
+function statusFieldWrite(s) {
+  statusSideSilent = true;
+  var $ = function(id) { return document.getElementById(id); };
+  $('statusRules').value = s.rules || '';
+  $('statusFind').value = s.find || '';
+  $('statusTpl').value = s.tpl || '';
+  $('statusCss').value = s.css || '';
+  $('statusFields').value = s.fields || '';
+  statusSideSilent = false;
+  statusRefreshMeta();
+}
+function statusRefreshMeta() {
+  var $ = function(id) { return document.getElementById(id); };
+  [['statusTpl', 'statusTplMeta'], ['statusFind', 'statusFindMeta'], ['statusRules', 'statusRulesMeta']].forEach(function(p) {
+    var v = $(p[0]).value.trim();
+    $(p[1]).textContent = v ? v.length + ' 字' : '空着';
+  });
+}
+function statusPaintMode() {
+  document.querySelectorAll('#statusPreviewMode button').forEach(function(b) {
+    b.classList.toggle('selected', b.dataset.mode === statusPreviewMode);
+  });
+}
+function statusHoldBegin() {
+  var snap = statusFieldSnap();
+  statusSideHold = { applied: statusCopySnap(snap), edit: statusCopySnap(snap) };
+  statusPreviewMode = 'applied';
+}
+function statusHoldEnd() {
+  statusSideHold = null;
+  statusPreviewMode = 'applied';
+  statusPaintMode();
+}
+// 保存角色时用正在编辑的那一份；当前看的是另一边，也先把输入框里的字收回来
+function statusFieldsForSave() {
+  if (!statusSideHold) return null;
+  statusSideHold[statusPreviewMode] = statusFieldSnap();
+  var s = statusSideHold.edit;
+  return {
+    fields: (s.fields || '').trim() || DEFAULT_LOOK.statusFields,
+    tpl: (s.tpl || '').trim(),
+    css: s.css || '',
+    find: (s.find || '').trim(),
+    rules: (s.rules || '').trim()
+  };
+}
+function syncStatusRegexForm(fold, into) {
+  if (statusSideSilent) return;
   var $ = function(id) { return document.getElementById(id); };
   if (fold && !$('statusFind').value.trim()) {
     var tpl = $('statusTpl').value.trim();
@@ -227,14 +290,28 @@ function syncStatusRegexForm(fold) {
       $('statusRules').value = c.rules + (extra ? '\n每一项的要求：\n' + extra : '');
     }
   }
-  [['statusTpl', 'statusTplMeta'], ['statusFind', 'statusFindMeta'], ['statusRules', 'statusRulesMeta']].forEach(function(p) {
-    var v = $(p[0]).value.trim();
-    $(p[1]).textContent = v ? v.length + ' 字' : '空着';
-  });
+  statusRefreshMeta();
+  if (!statusSideHold) statusHoldBegin();
+  else if (statusFormFromLook) statusFieldWrite(statusSideHold[statusPreviewMode]);
+  else if (into === 'edit') {
+    statusSideHold.edit = statusFieldSnap();
+    statusPreviewMode = 'edit';
+  } else statusSideHold[statusPreviewMode] = statusFieldSnap();
   if (fold) $('statusCodeFold').open = false;   // 规则和代码平时收着（用户要的）
+  statusPaintMode();
   statusLivePaint();
 }
-// 「现在的样子」：照表单里现在的写法画一张卡片（这个角色有状态栏记录就用最近一条，没有就画个样子）
+function setStatusPreviewMode(mode) {
+  mode = mode === 'edit' ? 'edit' : 'applied';
+  if (statusSideHold && mode !== statusPreviewMode) {
+    statusSideHold[statusPreviewMode] = statusFieldSnap();
+    statusPreviewMode = mode;
+    statusFieldWrite(statusSideHold[mode]);
+  } else statusPreviewMode = mode;
+  statusPaintMode();
+  statusLivePaint();
+}
+// 预览画的是当前这一边输入框里的代码，$1、$2 用「示例」填上
 function fitStatusLivePreview() {
   var box = document.getElementById('statusLive'), card = box.firstElementChild;
   if (!card || !card.classList.contains('cr-action-status-preview') || !box.clientWidth) return;
@@ -256,9 +333,11 @@ function statusFormLook() {
   return Object.assign({}, DEFAULT_LOOK, { statusOn: true, statusFields: p.fields, statusTpl: p.tpl, statusCss: p.css, statusFind: p.find, statusRules: p.rules });
 }
 function statusFormPreview() {
-  var c = charList[editingCharIndex], look = statusFormLook();
+  var c = charList[editingCharIndex];
+  if (!c) return null;
+  var look = statusFormLook();
   var system = typeof isSystemStatus === 'function' && isSystemStatus(Object.assign({}, c, { look: look }));
-  return statusCardEl(c, look, false, system);
+  return statusCardEl(c, look, true, system);
 }
 var statusEnlarge = actionLookPreviewButton(statusFormPreview, false, '状态栏预览');
 statusEnlarge.innerHTML = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5H2.5V6m7.5-3.5h3.5V6m0 4v3.5H10m-4 0H2.5V10"/></svg>';
@@ -284,13 +363,18 @@ function statusLivePaint() {
   if (statusLiveObserver && box.firstElementChild) statusLiveObserver.unobserve(box.firstElementChild);
   box.replaceChildren();
   if (!el) {
-    box.innerHTML = '<div class="auto-hint" style="margin:0;">还画不出来：规则和代码里还没写好</div>';
+    box.innerHTML = '<div class="auto-hint" style="margin:0;">' + (statusPreviewMode === 'applied' ? '还没有应用中的状态' : '还画不出来：规则和代码里还没写好') + '</div>';
     return;
   }
   box.appendChild(el);
   if (statusLiveObserver) statusLiveObserver.observe(el);
   fitStatusLivePreview();
 }
+document.getElementById('statusPreviewMode').addEventListener('click', function(e) {
+  var b = e.target.closest('button');
+  if (!b || !b.dataset.mode) return;
+  setStatusPreviewMode(b.dataset.mode);
+});
 ['statusTpl', 'statusFind', 'statusRules', 'statusCss'].forEach(function(id) {
   document.getElementById(id).addEventListener('input', function() { syncStatusRegexForm(); });
 });
@@ -320,6 +404,12 @@ document.getElementById('statusImportFile').addEventListener('change', function(
     if (!/\.json$/i.test(file.name)) {
       var html = importedCodeText(text, 'html').trim();
       if (/^<(?:!--|!?[a-z][\w:-]*(?:[\s/>]))/i.test(html)) {
+        if (statusSideHold && statusPreviewMode !== 'edit') {
+          statusSideHold[statusPreviewMode] = statusFieldSnap();
+          statusPreviewMode = 'edit';
+          statusFieldWrite(statusSideHold.edit);
+          statusPaintMode();
+        }
         tpl.value = html;
         document.getElementById('statusCodeFold').open = true;
         tpl.dispatchEvent(new Event('input', { bubbles: true }));
@@ -329,7 +419,7 @@ document.getElementById('statusImportFile').addEventListener('change', function(
     }
     var data = parseImportedJson(text);
     if (data.app === 'mphone' && data.type === 'status-presets' && Array.isArray(data.items)) {
-      var imported = 0, selected = statusPresetSelect.value;
+      var imported = 0, picked = null;
       data.items.forEach(function(item) {
         if (!item || typeof item.name !== 'string' || !item.name.trim()) return;
         var name = item.name.trim().slice(0, 16);
@@ -339,10 +429,14 @@ document.getElementById('statusImportFile').addEventListener('change', function(
           preset[key] = typeof item[key] === 'string' ? item[key] : '';
         });
         if (!previous) statusPresets.push(preset);
+        picked = preset;
         imported++;
       });
       saveStatusPresets();
-      paintStatusPresets(selected);
+      if (picked) {
+        paintStatusPresets(picked.id);
+        applyStatusPresetToForm(picked);
+      }
       showToast('✓ 导入了 ' + imported + ' 个预设', 'success');
       return;
     }
@@ -359,7 +453,7 @@ document.getElementById('statusImportFile').addEventListener('change', function(
     paintStatusPresets('');
     // 之前贴的规则留着（重新导入改好的正则时不用再贴）；小手机自己换算出来的那种清掉，换成酒馆的要贴的
     if (/^每次回复的最后另起一行，按下面的格式写你此刻的状态/.test(document.getElementById('statusRules').value)) document.getElementById('statusRules').value = '';
-    syncStatusRegexForm(true);
+    syncStatusRegexForm(true, 'edit');
     document.getElementById('statusCodeFold').open = true;
     showToast('✓ 已导入「' + (pick.scriptName || '状态栏') + '」' + (list.length > 1 ? '（文件里有 ' + list.length + ' 条，用了最像状态栏的一条）' : '') + '，把配套的规则贴进「生成规则」，点保存生效', 'success');
   }).catch(function() { showToast('✗ 读不了这个文件，请选状态栏预设、酒馆正则 JSON 或含 HTML 的文档', 'error'); });
@@ -470,6 +564,12 @@ function renderQuickPop() {
     // 世界书可多选：文件夹后面能展开，也能直接全选 / 取消。只换当前窗口（聊天 / 剧情）那栏
     // 系统级条目不在这里关，一直带着
     var groups = wbGroups(), wbDrama = currentCrSubView === 'contacts';
+    if (!char.isGroup) quickItem('跟随当前模型', char.wbAutoModel === false ? '已关闭' : '已开启', char.wbAutoModel !== false, function() {
+      char.wbAutoModel = char.wbAutoModel === false;
+      saveCharList();
+      renderQuickBar();
+    });
+    var wbModel = wbFollowModel(char);
     if (wbDrama && !char.dramaWb) char.dramaWb = { ids: [], folders: [] };
     var setWb = function(folders, ids) {
       if (wbDrama) { char.dramaWb.folders = folders; char.dramaWb.ids = ids; } else { char.worldbookFolders = folders; char.worldbookIds = ids; }
@@ -489,20 +589,17 @@ function renderQuickPop() {
       it.classList.add('cr-qb-wb-folder');
       if (nOn && !allOn) it.classList.add('part');
       if (gIds.length) {
-        var arrow = document.createElement('button');
-        arrow.type = 'button';
-        arrow.className = 'cr-qb-expand';
-        arrow.textContent = opened ? '收起' : '展开';
-        arrow.addEventListener('click', function(e) {
-          e.stopPropagation();
-          crQbWbOpen[g.id] = !crQbWbOpen[g.id];
-          renderQuickPop();
-        });
-        it.appendChild(arrow);
+        var arrow = document.createElement('span');
+        arrow.className = 'cr-qb-wb-chevron';
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = opened ? '▾' : '▸';
+        it.insertBefore(arrow, it.firstChild);
+        it.setAttribute('aria-expanded', String(opened));
         var allBtn = document.createElement('button');
         allBtn.type = 'button';
         allBtn.className = 'cr-qb-expand' + (allOn ? ' on' : '');
-        allBtn.textContent = allOn ? '取消' : '全选';
+        allBtn.textContent = allOn ? '全部关闭' : '全部打开';
+        allBtn.title = '批量修改手动关联';
         allBtn.addEventListener('click', function(e) {
           e.stopPropagation();
           var now = charWbOf(char, wbDrama);
@@ -516,7 +613,8 @@ function renderQuickPop() {
       if (!opened || !gIds.length) return;
       pick.forEach(function(en) {
         var on = fOn || cur.ids.indexOf(en.id) >= 0;
-        var sub = quickItem(en.name || '未命名', en.keywords ? '关键词' : '', on, function() {
+        var auto = wbFollowsModel(en, wbModel);
+        var sub = quickItem(en.name || '未命名', auto ? (on ? '手动＋跟随模型' : '跟随模型') : (en.keywords ? '关键词' : ''), on, function() {
           var now = charWbOf(char, wbDrama);
           var folderOn = now.folders.indexOf(g.id) >= 0;
           if (folderOn) setWb(now.folders.filter(function(id) { return id !== g.id; }), now.ids.concat(gIds.filter(function(id) { return id !== en.id; })));

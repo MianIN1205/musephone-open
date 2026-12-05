@@ -590,6 +590,7 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     if (divider < 0) return;
     var done = shown.slice(0, divider + 3);
     // 没写完的标记、表情包、撤回先不显示，等正式消息
+    if (typeof unwrapStickerMarks === 'function') done = unwrapStickerMarks(done);
     done = done.replace(/<撤回>[\s\S]*?(<\/撤回>|$)/g, '').replace(/[\[［【]\s*表情包\s*[:：][^\]］】\n]*[\]］】]?/g, '').replace(/<[^>\n]*$/, '');
     if (!rcCfg.actionOn) done = done.replace(actionRe(), '').replace(/[ \t]{2,}/g, ' ');
     if (/`{3}/.test(done) || msgHtmlLike(done)) return;
@@ -665,7 +666,7 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     if (archiveContext) baseMsgs.push(archiveContext);
     var preparation = cotRules(!isChatView, replyChar);
     var rules = [].concat(isChatView ? chatFormatRules(replyChar) : dramaFormatRules(replyChar), preparation);
-    var replyFocus = isChatView && !isGrp && currentTurn.length ? '先接住用户最后这一轮说的话。带日期的旧聊天、记忆总结和工具返回的文字用来补充当前问题。不要把旧聊天说成用户刚说过，也不要跳去回答旧问题。' +
+    var replyFocus = isChatView && !isGrp && currentTurn.length ? '直接回应用户最后一轮的话。背景只在能帮助当前话题时用上。除非对方请你确认或引用，只需接话，不必把对方刚说的内容换一种说法再说一遍。' +
       (correctingOldTopic ? ' 用户正在纠正串话。承认接错后，回到眼前的话题；不确定在问什么就问一句，别猜用户还说了别的话。' : '') : '';
     var dateFocus = importantDates ? importantDateFocus(importantDates) : '';
     if (importantDates) rules.push({ role: 'system', content: promptBlock('纪念日规则', fillMacros(importantDateRule(importantDates), replyChar)) });

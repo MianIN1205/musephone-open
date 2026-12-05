@@ -65,6 +65,7 @@ STK_DEFAULTS.forEach(function(entry) {
 });
 if (stkNamesShortened) saveStickers();
 var stkCurCat = stkData.cats.length ? stkData.cats[0].id : '';
+var stkLocateIds = {};
 
 function saveStickers() { mphoneStore.save('mphone_stickers', stkData); }
 function stkNewId(prefix) { return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
@@ -435,7 +436,7 @@ function renderStickerDrawer() {
   }
   items.forEach(function(s) {
     var item = document.createElement('button');
-    item.className = 'stk-item' + (s.b64Fail ? ' no-see' : '');
+    item.className = 'stk-item' + (s.b64Fail ? ' no-see' : '') + (stkLocateIds[s.id] ? ' stk-located' : '');
     item.dataset.id = s.id;
     var box = document.createElement('div');
     box.className = 'stk-thumb';
@@ -479,6 +480,44 @@ function sendSticker(s) {
 
 if (crEmojiBtn) crEmojiBtn.addEventListener('click', renderStickerDrawer);
 renderStickerDrawer();
+
+// 聊天里点开表情包后「在表情库查找」：回到聊天，打开表情抽屉，高亮同一张（网址相同的都算，方便看重复和失效的）
+function locateStickerInDrawer(sticker) {
+  if (!sticker || openingChatCharIdx === -1 || !crEmojiPanel) {
+    showToast('先打开一个聊天，才能在表情库里找', 'plain');
+    return;
+  }
+  var url = sticker.url || '';
+  var key = stkKey(sticker.name);
+  var hits = url ? stkData.items.filter(function(s) { return s.url === url; }) : [];
+  if (!hits.length && key) hits = stkData.items.filter(function(s) { return stkKey(s.name) === key; });
+  if (!hits.length) { showToast('表情库里没有这张', 'plain'); return; }
+  if (typeof currentCrSubView !== 'undefined' && currentCrSubView !== 'chat' && typeof switchChatRoomSubView === 'function') {
+    switchChatRoomSubView('chat');
+  }
+  var here = hits.filter(function(s) { return s.cat === hits[0].cat; });
+  var rest = hits.length - here.length;
+  if (typeof closeCrPlusPanel === 'function') closeCrPlusPanel();
+  stkCurCat = hits[0].cat;
+  stkLocateIds = {};
+  here.forEach(function(s) { stkLocateIds[s.id] = true; });
+  crEmojiPanel.classList.add('open');
+  crEmojiPanel.inert = false;
+  if (crEmojiBtn) { crEmojiBtn.classList.add('active'); crEmojiBtn.setAttribute('aria-expanded', 'true'); }
+  if (typeof crBottomBar !== 'undefined' && crBottomBar) crBottomBar.classList.add('panel-open');
+  renderStickerDrawer();
+  requestAnimationFrame(function() {
+    var first = stkGrid && stkGrid.querySelector('.stk-located');
+    if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
+  });
+  if (rest) showToast('这个分类里有 ' + here.length + ' 张，别的分类还有 ' + rest + ' 张', 'plain');
+  else if (here.length > 1) showToast('找到 ' + here.length + ' 张一样的', 'plain');
+}
+var closeCrPlusPanelOrig = closeCrPlusPanel;
+closeCrPlusPanel = function() {
+  stkLocateIds = {};
+  closeCrPlusPanelOrig();
+};
 // 以前导入、还没存小图的，打开应用一会儿后在后台补上
 setTimeout(function() { stkCacheQueue(); }, 4000);
 
@@ -599,11 +638,16 @@ function appendStickerMsg(role, m, targetListEl, targetEmptyEl) {
 
 // 角色回复里的「[表情包：名字]」：名字在 TA 能用的分类里的（差一点的也算，见 findStickerLoose），拆成单独一条表情包消息；
 // 对不上的、TA 没开表情包却学着写的，直接拿掉不显示（用户要的：发不出来就藏起来，不要剩一行文字）
+var STK_WRAPPED_RE = new RegExp('(\\*{1,3})[ \\t]*(' + STK_RE.source + ')[ \\t]*\\1', 'g');
+function unwrapStickerMarks(text) {
+  return text.replace(STK_WRAPPED_RE, '$2');
+}
 function stickerSplitParts(parts, char) {
   var pool = stkCharItems(char);
   var out = [];
   parts.forEach(function(p) {
     if (typeof p !== 'string') { out.push(p); return; }
+    p = unwrapStickerMarks(p);
     var last = 0, m, segs = [];
     STK_RE.lastIndex = 0;
     while ((m = STK_RE.exec(p))) {

@@ -4,8 +4,12 @@
 .cr-qb {
   display: none; flex-shrink: 0; position: relative; z-index: 5;
   gap: 6px; padding: 7px 12px 5px; overflow: visible;
+  justify-content: flex-start; align-items: center;
+  background: none; box-shadow: none;
 }
 #appChatRoom.cr-qb-on .cr-qb { display: flex; }
+/* 胶囊只包住字，不拉成一整条。背景从胶囊之间露出来。仿 siya 收进顶栏时仍按顶栏宽度分。 */
+#appChatRoom:not(.cr-qb-in-nav) .cr-qb-chip { flex: 0 1 auto; width: auto; max-width: 46%; overflow: hidden; }
 .cr-qb-chip {
   flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 4px;
   border: 1px solid rgba(210,170,175,0.4); border-radius: 12px;
@@ -41,11 +45,12 @@
 .cr-qb-item-sub { flex-shrink: 0; font-size: 11px; color: #aaa; font-weight: 400; }
 .cr-qb-model-preset .cr-qb-item-sub { max-width: 66%; overflow-wrap: anywhere; text-align: right; }
 .cr-qb-empty { padding: 10px; font-size: 12px; color: #aaa; text-align: center; }
-/* 世界书：文件夹后面是全选 / 取消和展开。小条目和文件夹左对齐，前面一个圆点 */
+/* 世界书：点文件夹名称展开，右侧按钮批量切换手动关联。 */
 .cr-qb-item.part { color: #c77a92; }
 .cr-qb-expand { flex-shrink: 0; margin-left: 4px; border: none; border-radius: 8px; padding: 3px 8px; font: inherit; font-size: 11px; font-weight: 500; background: rgba(0,0,0,0.05); color: #999; cursor: pointer; }
 .cr-qb-expand.on { color: #C05070; background: rgba(208,88,120,0.12); }
 .cr-qb-item.cr-qb-wb-folder { font-weight: 600; }
+.cr-qb-wb-chevron { color: #966879; flex-shrink: 0; }
 .cr-qb-item.cr-qb-wb-folder.selected .cr-qb-item-sub { color: #C05070; }
 .cr-qb-item.cr-qb-wb-folder.part .cr-qb-item-sub { color: #c77a92; }
 .cr-qb-item.cr-qb-sub { margin-left: 0; padding: 5px 10px; font-size: 11.5px; font-weight: 400; }

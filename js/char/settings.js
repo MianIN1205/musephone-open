@@ -140,7 +140,7 @@ function renderBubbleTpls() {
     c.className = 'bubble-tpl' + (t.id === bubbleTplCur ? ' selected' : '');
     c.id = 'btpl-' + t.id;
     c.dataset.v = t.id;
-    c.innerHTML = '<div class="btpl-box"><div class="chat-msg-row ai"><div class="chat-msg-bubble">嗨</div></div><div class="chat-msg-row user"><div class="chat-msg-bubble">在呢</div></div></div><b></b>';
+    c.innerHTML = '<div class="btpl-box"><div class="chat-msg-row ai"><div class="chat-msg-bubble cr-text-bubble">嗨</div></div><div class="chat-msg-row user"><div class="chat-msg-bubble cr-text-bubble">在呢</div></div></div><b></b>';
     c.querySelector('b').textContent = t.name;
     c.addEventListener('click', function() {
       bubbleTplCur = t.id;
@@ -385,6 +385,7 @@ function setChatCfgForm(c) {
   $('chatTranslate').checked = c.translate;
   $('replyMin').value     = c.replyMin;
   $('replyMax').value     = c.replyMax;
+  $('chatShareStyle').value = ['quiet', 'open'].includes(c.shareStyle) ? c.shareStyle : 'adaptive';
   $('patOn').checked      = c.patOn;
   $('patSuffix').value    = c.patSuffix;
   $('voiceApiOn').checked = !!c.voiceApi;
@@ -431,6 +432,7 @@ function readChatCfgForm() {
     translate: $('chatTranslate').checked,
     replyMin:  Math.min(rMin, rMax),
     replyMax:  Math.max(rMin, rMax),
+    shareStyle: $('chatShareStyle').value,
     patOn:     $('patOn').checked,
     patSuffix: $('patSuffix').value.trim(),
     voiceApi:  $('voiceApiOn').checked,
@@ -489,13 +491,16 @@ function setLookForm(l) {
   document.getElementById('statusCss').value = l.statusCss;
   document.getElementById('statusFind').value = l.statusFind || '';
   document.getElementById('statusRules').value = l.statusRules || '';
+  statusFormFromLook = true;
   if (typeof syncStatusRegexForm === 'function') syncStatusRegexForm(true);
+  statusFormFromLook = false;
   if (typeof statusPresetBox !== 'undefined') statusPresetBox.refresh();   // 预设抽屉上写现在用的是哪个
 }
 
 function readLookForm() {
   var a = document.querySelector('#layoutHeadAlignRow .pf-radio-btn.selected');
   var fm = document.querySelector(csLookView === 'drama' ? '#dramaFormatRow .pf-radio-btn.selected' : '#layoutFormatRow .pf-radio-btn.selected');
+  var statusSnap = typeof statusFieldsForSave === 'function' ? statusFieldsForSave() : null;
   return {
     showAvatar:   document.getElementById('layoutAvatar').checked,
     headAvatar:   document.getElementById('layoutHeadAvatar').checked,
@@ -512,11 +517,11 @@ function readLookForm() {
     thinkCss:     document.getElementById('thinkStyleCss').value.trim().slice(0, 2000),
     statusOn:     document.getElementById('statusOn').checked,
     statusDrama:  document.getElementById('statusDrama').checked,
-    statusFields: document.getElementById('statusFields').value.trim() || DEFAULT_LOOK.statusFields,
-    statusTpl:    document.getElementById('statusTpl').value.trim(),
-    statusCss:    document.getElementById('statusCss').value,
-    statusFind:   document.getElementById('statusFind').value.trim(),
-    statusRules:  document.getElementById('statusRules').value.trim()
+    statusFields: statusSnap ? statusSnap.fields : (document.getElementById('statusFields').value.trim() || DEFAULT_LOOK.statusFields),
+    statusTpl:    statusSnap ? statusSnap.tpl : document.getElementById('statusTpl').value.trim(),
+    statusCss:    statusSnap ? statusSnap.css : document.getElementById('statusCss').value,
+    statusFind:   statusSnap ? statusSnap.find : document.getElementById('statusFind').value.trim(),
+    statusRules:  statusSnap ? statusSnap.rules : document.getElementById('statusRules').value.trim()
   };
 }
 
@@ -917,7 +922,7 @@ function readCharForm() {
     charAlias:        document.getElementById('charAlias').value.trim(),
     charHandle:       charHandleLimit(document.getElementById('charHandle').value.trim()),
     charBio:          document.getElementById('charBio').value.trim(),
-    charBirth:        document.getElementById('charBirth').value || '',
+    charBirth:        old.builtinAssistant && typeof MIANIN_BIRTH !== 'undefined' ? MIANIN_BIRTH : (document.getElementById('charBirth').value || ''),
     userNickname:     document.getElementById('userNickname').value.trim(),
     charPersona:      document.getElementById('charPersona').value,
     charAvatar:       old.builtinAssistant && typeof MIANIN_AVATAR !== 'undefined' ? MIANIN_AVATAR : (document.getElementById('charAvatarBox')._img || ''),
@@ -1011,6 +1016,7 @@ function updateCharWbCount() {
 // keepView：从聊天室打开时，本次对话期间保持上次退出时的页面和滚动位置
 // roomLookView：从聊天或剧情的齿轮进入时，美化只编辑这一边
 function openCharSetting(idx, draft, keepView, roomLookView) {
+  if (typeof statusHoldEnd === 'function') statusHoldEnd();
   editingCharIndex = idx;
   csRoomLookView = roomLookView || null;
   document.getElementById('csThinkStyle').open = false;
