@@ -32,8 +32,27 @@ function cssPreviewMsgs(drama) {
     return Object.assign(message, { time: start + index * 12000, _floor: index + 1 });
   });
 }
+var cssPreviewSheetCache = new WeakMap();
 function cssPreviewSheets() {
-  return Array.prototype.map.call(document.querySelectorAll('link[rel="stylesheet"]'), function(l) { return '<link rel="stylesheet" href="' + l.href + '">'; }).join('');
+  return Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map(function(link) {
+    if (link.disabled) return '';
+    var cached = cssPreviewSheetCache.get(link);
+    if (cached && cached.href === link.href) return cached.html;
+    var href = link.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    var fallback = '<link rel="stylesheet" href="' + href + '">';
+    try {
+      if (!link.sheet) return fallback;
+      if (link.media && link.media !== 'all') {
+        var media = link.media.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+        return '<link rel="stylesheet" href="' + href + '" media="' + media + '">';
+      }
+      var css = Array.from(link.sheet.cssRules, function(rule) { return rule.cssText; }).join('\n');
+      // 含路径的表保留链接，让字体、图片和导入仍以原文件为基准。
+      var html = /url\s*\(|@import/i.test(css) ? fallback : '<style>' + css.replace(/<\/style/gi, '<\\/style') + '</style>';
+      cssPreviewSheetCache.set(link, { href: link.href, html: html });
+      return html;
+    } catch (_) { return fallback; }
+  }).join('');
 }
 // 聊天室：复制一份真的结构，把消息列表换成那个角色的几条
 function cssPreviewRoomHtml(a, c) {
@@ -44,11 +63,13 @@ function cssPreviewRoomHtml(a, c) {
   list._lookPreview = true;
   var empty = document.createElement('div');
   var keep = openingChatCharIdx;
-  openingChatCharIdx = idx;   // 头像、名字、{{char}} 用那个角色的
+  if (c._lookSample) { idx = charList.length; charList.push(c); }
+  openingChatCharIdx = idx;   // 头像、名字、{{char}} 用预览对象
   try { cssPreviewMsgs(drama).forEach(function(m) { renderHistMsg(m, list, empty); }); }
-  finally { openingChatCharIdx = keep; }
+  finally { openingChatCharIdx = keep; if (c._lookSample) charList.pop(); }
   var room = appChatRoom.cloneNode(true);
   room.classList.add('active');
+  room.classList.toggle('cr-drama', drama);
   room.classList.add('cr-qb-on');
   room.removeAttribute('style');
   room.querySelectorAll('.cr-status-panel, .cr-sp-mask, .cr-plus-panel:not(#crPlusPanel), .cr-select-bar, .stk-suggest, .cr-quote-bar, .mine-acc-overlay').forEach(function(el) { el.remove(); });
@@ -126,7 +147,9 @@ function cssPreviewRoomHtml(a, c) {
     room.appendChild(contextMenu);
   }
   var guard = typeof cssGuard === 'function' ? cssGuard : function(s) { return s || ''; };
-  return { room: room, css: lookCss(part, '#appChatRoom') + '\n' + guard(part.customCss || ''), global: guard(globalCssForChat()) };
+  var key = drama ? 'room-drama' : 'room-chat';
+  var scopedCss = compileLookAreaCss(key, lookAreaCss[key]);
+  return { room: room, css: lookCss(part, '#appChatRoom') + '\n' + windowLookCss(part.customCss || ''), global: c._lookSample ? '' : guard(globalCssForChat()) + '\n' + scopedCss };
 }
 // 全局样式：桌面（时钟、图标、程序坞）
 function cssPreviewDeskHtml(a) {
@@ -135,25 +158,48 @@ function cssPreviewDeskHtml(a) {
   ['.status-bar', '.wp-blur-layer', '.desktop', '.dock'].forEach(function(s) { var el = phone.querySelector(':scope > ' + s); if (el) wrap.appendChild(el.cloneNode(true)); });
   return { html: wrap.innerHTML, css: '', global: assistantCssPatch(globalCss, a), phoneStyle: phone.getAttribute('style') || '', phoneClass: phone.className };
 }
+function cssPreviewChatPagesHtml(a) {
+  var panel = a.target === 'chat-pages' ? 'messages' : a.target.slice(5);
+  var app = document.getElementById('appChat').cloneNode(true);
+  app.classList.add('active');
+  app.querySelectorAll('.chat-panel').forEach(function(el) { el.classList.toggle('active', el.dataset.panel === panel); });
+  app.querySelectorAll('.chat-tab-item').forEach(function(el) { el.classList.toggle('active', el.dataset.tab === panel); });
+  var existing = a.target === 'chat-pages' ? '' : compileLookAreaCss('chat-pages', lookAreaCss['chat-pages']);
+  var next = compileLookAreaCss(a.target, assistantCssPatch(lookAreaCss[a.target] || '', a));
+  return { html: app.outerHTML, css: '', global: cssGuard(globalCss) + '\n' + existing + '\n' + next };
+}
+function cssPreviewSharedRoomHtml(a) {
+  var drama = a.target === 'room-drama';
+  var p = cssPreviewRoomHtml({ view: drama ? 'drama' : 'chat' }, assistantSampleChar());
+  if (drama) p.room.classList.remove('no-drama');
+  p.room.querySelector('.chat-room-main-title').textContent = drama ? '剧情窗口预览' : '聊天窗口预览';
+  p.global = cssGuard(globalCssForChat()) + '\n' + compileLookAreaCss(a.target, assistantCssPatch(lookAreaCss[a.target] || '', a));
+  return p;
+}
 function cssMiniPreview(a) {
-  var c = (!a.target || a.target === 'global') ? null : findCharByName(a.target);
-  if (a.target && a.target !== 'global' && !c) return null;
+  var sample = assistantIsSample(a);
+  var c = sample ? assistantSampleChar() : (!a.target || a.target === 'global') ? null : findCharByName(a.target);
+  var area = isLookArea(a.target);
+  if (a.target && a.target !== 'global' && !c && !area) return null;
   var p;
-  try { p = c ? cssPreviewRoomHtml(a, c) : cssPreviewDeskHtml(a); } catch (e) { console.warn('[Mphone] 预览没画出来:', e); return null; }
+  try {
+    p = area ? (a.target.startsWith('room-') ? cssPreviewSharedRoomHtml(a) : cssPreviewChatPagesHtml(a)) : c ? cssPreviewRoomHtml(sample ? Object.assign({}, a, { view: a.target === 'sample-drama' ? 'drama' : 'chat' }) : a, c) : cssPreviewDeskHtml(a);
+  } catch (e) { console.warn('[Mphone] 预览没画出来:', e); return null; }
+  if (!p) return null;
   var W = 390, H = 560, expandedHeight = 650;
-  var shell = '<!doctype html><html><head><meta charset="utf-8"><base href="' + location.href.replace(/"/g, '') + '">' + cssPreviewSheets() +
+  var shell = '<!doctype html><html><head><meta charset="utf-8"><style>' + WINDOW_LOOK_LAYERS + '</style><base href="' + location.href.replace(/"/g, '') + '">' + cssPreviewSheets() +
     '<style>html,body{margin:0;padding:0;overflow:hidden;background:transparent}' +
     '.phone{transform:none!important;width:' + W + 'px!important;height:100vh!important;max-width:none!important;max-height:none!important;border:0!important;border-radius:0!important;box-shadow:none!important;margin:0!important}' +
-    '#appChatRoom{position:absolute!important;inset:0!important;transform:none!important;opacity:1!important;border-radius:0!important;transition:none!important}' +
+    '#appChat,#appChatRoom{position:absolute!important;inset:0!important;transform:none!important;opacity:1!important;border-radius:0!important;transition:none!important}' +
     '*{animation:none!important;transition:none!important}</style>' +
-    '<style>' + (p.global || '') + '</style><style>' + p.css + '</style></head><body>' +
+    '<style>' + (p.global || '').replace(/<\/style/gi, '<\\/style') + '</style><style>' + (p.css).replace(/<\/style/gi, '<\\/style') + '</style></head><body>' +
     '<div class="' + (p.phoneClass ? p.phoneClass.replace(/"/g, '') : 'phone fullscreen') + '"' + (p.phoneStyle ? ' style="' + p.phoneStyle.replace(/"/g, '&quot;') + '"' : '') + '>';
   var tail = '</div></body></html>';
   var live = p.room ? cssPreviewLiveScript() : '';
   var doc = shell + (p.room ? p.room.outerHTML : p.html) + live + tail;
   var box = cssPreviewFrame(doc, H);
   var open = actionLookPreviewButton(function() {
-    return cssPreviewFrame(doc, expandedHeight);
+    return cssPreviewFrame(doc, expandedHeight, true);
   }, !!p.room);
   open.className = 'cr-css-preview-open';
   var label = document.createElement('span');
@@ -172,25 +218,65 @@ function cssPreviewLiveScript() {
     'if(plus&&panel){var show=!panel.classList.contains("open");panel.classList.toggle("open",show);if(bar)bar.classList.toggle("panel-open",show);if(plusBtn)plusBtn.classList.toggle("active",show);if(show&&voice)voice.classList.remove("open");}' +
     '});})();<\/script>';
 }
-function cssPreviewFrame(doc, height) {
+var cssPreviewPending = new WeakMap(), cssPreviewWindows = new WeakMap();
+var cssPreviewVisibility = typeof IntersectionObserver === 'function' ? new IntersectionObserver(function(entries, observer) {
+  entries.forEach(function(entry) {
+    if (entry.isIntersecting) { observer.unobserve(entry.target); startCssPreview(entry.target); }
+    else if (!entry.target.isConnected) observer.unobserve(entry.target);
+  });
+}, { rootMargin: '200px' }) : null;
+var cssPreviewSize = typeof ResizeObserver === 'function' ? new ResizeObserver(function(entries, observer) {
+  entries.forEach(function(entry) {
+    if (entry.target.isConnected) fitCssPreview(entry.target);
+    else observer.unobserve(entry.target);
+  });
+}) : null;
+function revealCssPreview(box) {
+  box.classList.add('loaded');
+  box.removeAttribute('aria-busy');
+  fitCssPreview(box);
+}
+window.addEventListener('message', function(event) {
+  if (event.data !== 'muse-css-preview-ready') return;
+  var box = cssPreviewWindows.get(event.source);
+  if (box) revealCssPreview(box);
+});
+function startCssPreview(box) {
+  var doc = cssPreviewPending.get(box);
+  if (!box.isConnected || !doc) return;
+  cssPreviewPending.delete(box);
+  var frame = box.querySelector('iframe');
+  cssPreviewWindows.set(frame.contentWindow, box);
+  frame.addEventListener('load', function() { revealCssPreview(box); }, { once: true });
+  var ready = '<script>document.addEventListener("DOMContentLoaded",function(){parent.postMessage("muse-css-preview-ready","*")},{once:true});</script>';
+  var end = doc.lastIndexOf('</body>');
+  frame.srcdoc = end < 0 ? doc + ready : doc.slice(0, end) + ready + doc.slice(end);
+  fitCssPreview(box);
+}
+function cssPreviewFrame(doc, height, eager) {
   var box = document.createElement('div');
   box.className = 'cr-css-preview';
   box.style.setProperty('--look-preview-height', height + 'px');
   box.style.aspectRatio = '390 / ' + height;
+  box.setAttribute('aria-busy', 'true');
   var frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('tabindex', '-1');
   frame.title = '美化效果';
-  frame.srcdoc = doc;
-  frame.addEventListener('load', function() { fitCssPreview(box); }, { once: true });
-  box.appendChild(frame);
-  requestAnimationFrame(function() { fitCssPreview(box); });
+  var waiting = document.createElement('span');
+  waiting.className = 'cr-css-preview-wait';
+  waiting.textContent = '正在加载美化预览…';
+  box.append(frame, waiting);
+  cssPreviewPending.set(box, doc);
+  if (cssPreviewSize) cssPreviewSize.observe(box);
+  if (eager || !cssPreviewVisibility) requestAnimationFrame(function() { startCssPreview(box); });
+  else cssPreviewVisibility.observe(box);
   return box;
 }
 
 function fitCssPreview(box) {
   if (!box || !box.clientWidth) return;
-  box.firstElementChild.style.transform = 'scale(' + (parseFloat(getComputedStyle(box).width) / 390) + ')';
+  box.querySelector('iframe').style.transform = 'scale(' + (parseFloat(getComputedStyle(box).width) / 390) + ')';
   box.classList.add('ready');
 }
 

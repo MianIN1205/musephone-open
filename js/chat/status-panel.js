@@ -10,9 +10,15 @@ var STATUS_HISTORY = 10;
 var STATUS_HISTORY_DRAMA = 5;   // 剧情窗口只看最近 5 条（用户要的）
 // 一条状态栏画成什么样：第一次画好就存在这条消息上（m.statusHtml / m.statusLined），以后打开面板直接用，不再每次跑正则（用户要的，像 ovo 那样存渲染好的；
 // 以前每次打开都重新匹配，复杂的正则会卡）。之后改了美化，旧的几条保持当时的样子，新的照新写法画
+function statusUsesTextPaper(look, spec) {
+  if (!statusTplOf(look)) return true;
+  if (!spec) return false;
+  var generated = statusConvertTpl('', look && look.statusFields);
+  return spec.tpl === generated.tpl && spec.find === generated.find;
+}
 function statusBodyOf(char, look, m) {
   if (typeof m.statusHtml === 'string' && !(m.statusLined && /<\/?\s*状态栏\s*>|\[\/?\s*状态栏\s*\]|<\/?\s*status\s*>|\[\/?\s*status\s*\]/i.test(m.statusHtml))) return { body: m.statusHtml, lined: !!m.statusLined, cached: true };
-  var spec = statusSpec(look), rx = spec ? statusRegexRender(spec, m.status) : null, body, lined = false;
+  var spec = statusSpec(look), rx = spec && !statusUsesTextPaper(look, spec) ? statusRegexRender(spec, m.status) : null, body, lined = false;
   if (rx) body = statusSafeHtml(fillMacros(rx, char));
   else if (statusIsHtml(m.status)) body = statusSafeHtml(fillMacros(m.status, char));
   else { body = statusTextHtml(fillMacros(m.status, char).replace(/\n+/g, '|')); lined = true; }
@@ -170,7 +176,7 @@ function statusCardMarkup(look, body) {
 function statusCardClass(look, lined, system) {
   var tpl = !system && !lined && look && typeof statusTplOf === 'function' ? String(statusTplOf(look) || '') : '';
   var own = !!(look && look.statusCss) || (!!tpl && tpl !== DEFAULT_STATUS_TPL);
-  return 'cr-status-card' + (lined ? ' cr-status-lined' : '') + (!lined && !system && own ? ' cr-status-free' : '');
+  return 'cr-status-card' + (system ? ' cr-status-system' : '') + (lined ? ' cr-status-lined' : '') + (!lined && !system && own ? ' cr-status-free' : '');
 }
 
 function syncDramaInlineStatus(row, char, prefs, look) {
@@ -224,9 +230,10 @@ function statusFontFollow(html) {
 }
 // MianIN 的美化确认卡片用固定字段，和聊天室预览一样不读取对话。
 function statusPreviewEl(a) {
-  var char = typeof findCharByName === 'function' ? findCharByName(a.target) : null;
+  var char = assistantStatusTarget(a);
   if (!char) return null;
-  return statusCardEl(char, Object.assign({}, DEFAULT_LOOK, char.look || {}, typeof statusLookPatch === 'function' ? statusLookPatch(a) : {}), true);
+  var design = assistantStatusDesign(char, a);
+  return statusCardEl(char, design.look, true, design.system);
 }
 // 照一套状态栏写法画一张卡片（和面板里一样放进 Shadow DOM）：有最近一条状态栏就用它；没有时（needLast = false）把模板里的 $1、$2 换成「…」画个样子
 function statusCardEl(char, look, sample, system) {
@@ -234,11 +241,15 @@ function statusCardEl(char, look, sample, system) {
   var last = null;
   for (var i = hist.length - 1; i >= 0; i--) if (hist[i] && hist[i].status && !hist[i].recalled) { last = hist[i]; break; }
   var spec = statusSpec(look);
-  if (!last && (!spec || !spec.tpl)) return null;
+  var paper = !system && statusUsesTextPaper(look, spec);
+  if (!last && !system && (!spec || !spec.tpl) && !(sample && paper)) return null;
+  if (sample && paper && (!last || last.status === '[系统状态栏]' || statusIsHtml(last.status))) {
+    last = { status: '心情：松快了一点 | 位置：家里的窗边 | 在做什么：翻看没读完的小说' };
+  }
   if (!last) last = { status: '' };
-  var rx = !system && last.status && spec ? statusRegexRender(spec, last.status) : null, body, lined = false;
-  // 设置预览：最近一条对得上就填进这套模板；对不上就画模板本身（$1 写成「示例」）。不要退回旧的线条纸，那张纸看起来还是默认状态栏
-  if (!rx && spec && spec.tpl && (sample || !last.status)) {
+  var rx = !system && !paper && last.status && spec ? statusRegexRender(spec, last.status) : null, body, lined = false;
+  // 自定义模板对不上时，仍优先展示该模板的示例。
+  if (!paper && !rx && spec && spec.tpl && (sample || !last.status)) {
     rx = String(spec.tpl).replace(/\$\d+|\{\{\s*match\s*\}\}/gi, sample ? '示例' : '…');
   }
   if (system) {
@@ -269,7 +280,7 @@ function renderStatusPanel() {
     var liveItem = document.createElement('div');
     liveItem.className = 'cr-sp-item';
     var liveCard = document.createElement('div');
-    liveCard.className = 'cr-status-card';
+    liveCard.className = statusCardClass(look, false, true);
     liveCard.attachShadow({ mode: 'open' }).innerHTML = statusCardMarkup(look, systemStatusHtml(char));
     liveItem.appendChild(liveCard);
     var liveTrack = document.createElement('div');
@@ -299,7 +310,7 @@ function renderStatusPanel() {
     var sb = statusBodyOf(char, look, m), body = sb.body, lined = sb.lined;
     if (!sb.cached) newCache = true;
     var card = document.createElement('div');
-    card.className = statusCardClass(look, lined, false);
+    card.className = statusCardClass(look, lined, !drama && m.status === '[系统状态栏]');
     var root = card.attachShadow({ mode: 'open' });
     var cardHtml = statusCardMarkup(look, body);
     root.innerHTML = cardHtml;
