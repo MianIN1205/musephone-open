@@ -143,7 +143,7 @@
 .desktop:not(.editing) .desk-widget { touch-action: pan-y; }
 .phone .desk-grid {
   --desk-label-space: 19px;
-  --desk-fit-icon: var(--desk-short-icon, 50px);
+  --desk-fit-icon: var(--desk-fitted-icon, var(--desk-short-icon, 50px));
 }
 .phone .desk-grid > .dock-item,
 .phone .desk-grid > .desk-widget { padding-top: max(0px, calc((var(--desk-cell, 73.5px) - var(--desk-fit-icon) - var(--desk-label-space)) / 2)); }
@@ -171,7 +171,7 @@
   .phone .info-card .avatar { width: var(--desk-short-avatar); height: var(--desk-short-avatar); }
   .phone .info-card .info-text { gap: clamp(4px, calc(5vh - 27px), 9px); }
   .phone .info-card .clock-display { font-size: clamp(18px, calc(3vh - .6px), 21px); }
-  .phone .desktop > .desk-grid {
+  .phone .desktop .desk-grid {
     --desk-label-space: 17px;
     margin-top: clamp(10px, calc(8vh - 39.6px), 18px);
   }
@@ -203,7 +203,7 @@
   .phone.fullscreen > .desktop > .info-card {
     padding-block: clamp(9px, calc(7dvh - 34.4px), 16px);
   }
-  .phone.fullscreen > .desktop > .desk-grid {
+  .phone.fullscreen > .desktop .desk-grid {
     margin-top: clamp(10px, calc(8dvh - 39.6px), 18px);
   }
   .phone.fullscreen > .dock {
@@ -239,7 +239,7 @@
   height: var(--desk-short-avatar);
 }
 .phone:not(.fullscreen) > .desktop > .info-card .info-text { gap: 5px; }
-.phone:not(.fullscreen) > .desktop > .desk-grid {
+.phone:not(.fullscreen) > .desktop .desk-grid {
   --desk-label-space: 17px;
   margin-top: clamp(10px, calc(var(--desk-frame-height) * .08 - 39.6px), 14px);
 }
@@ -257,10 +257,9 @@
   height: calc(var(--desk-short-icon) - 12px);
 }
 
-.desktop .desk-grid[hidden], .desktop.editing + .desk-page-nav { display: none; }
 #deskGridExtra > .dock-item { grid-row: 1; }
-#deskGridExtra > #dockBlindbox { grid-column: 2; }
-#deskGridExtra > #dockMakePet { grid-column: 3; }
+#deskGridExtra > #dockBlindbox { grid-column: 1; }
+#deskGridExtra > #dockMakePet { grid-column: 2; }
 .desk-app-shortcut {
   border: 0; background: transparent; color: inherit; font: inherit;
 }
@@ -274,12 +273,19 @@
 }
 .desk-page-nav button::after {
   content: ""; width: 6px; height: 6px; border-radius: 50%;
-  background: rgba(110, 72, 86, .42);
+  background: rgba(110, 110, 118, .34);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, .65);
 }
-.desk-page-nav button[aria-current="page"]::after { background: #9a6276; }
+.desk-page-nav button[aria-current="page"]::after { background: #777681; }
 
 /* 全屏可用高度足够时，将多出的空间匀到各排之间。 */
 @media (max-width: 480px) {
   .phone.fullscreen > .desktop { --desk-row-stretch: 8px; }
 }
+
+.desktop { touch-action: pan-y pinch-zoom; }
+.desk-pages { flex: none; overflow: clip; }
+.desk-pages-track { display: flex; transform: translateX(calc(var(--desk-page-offset, 0%) + var(--desk-swipe-offset, 0px))); transition: transform 240ms ease-out; }
+.desk-pages-track.desk-swiping { transition: none; }
+.desk-page { flex: 0 0 100%; min-width: 0; }
+@media (prefers-reduced-motion: reduce) { .desk-pages-track { transition: none; } }
