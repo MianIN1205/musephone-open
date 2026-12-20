@@ -2,6 +2,10 @@
 
 // ---------- 聊天消息长按：收藏 / 复制 ----------
 var msgCtxMenu = document.getElementById('msgCtxMenu');
+var translateItem = document.createElement('button');
+translateItem.dataset.act = 'translate';
+translateItem.textContent = '翻译';
+msgCtxMenu.querySelector('[data-act="copy"]').before(translateItem);
 var ctxTarget = null;     // { kind, text, images, author }
 var suppressClick = false;
 
@@ -12,14 +16,21 @@ function snapshotBubble(bubble) {
   var isUser = row && row.classList.contains('user');
   var char = charList[openingChatCharIdx] || {};
   var author = row && row._msg && row._msg.narr ? '旁白' : isUser ? (resolveCharAccount(char).nickname || '我') : (char.charAlias || char.charName || '角色');
+  var m = row && row._msg;
+  if (m && !m.recalled && (m.forward || m.images && m.images.length)) {
+    return { kind: m.forward ? 'text' : 'image', text: m.forward ? m.content : '', images: chatRecordImageSources(m), author: author };
+  }
   var img = bubble.querySelector('img');
   if (img) return { kind: 'image', text: '', images: [img.src], author: author };
   if (bubble.querySelector('.voice-bubble-inner')) {
     var vm = row && row._msg;
     return { kind: 'text', text: '[语音消息]' + (vm && vm.transcript ? '：' + vm.transcript : ''), images: [], author: author };
   }
-  var tr = bubble.querySelector('.cr-translation');
-  var text = tr ? bubble.textContent.slice(0, bubble.textContent.length - tr.textContent.length).trim() + '\n（译）' + tr.textContent : bubble.textContent;
+  if (bubble.querySelector('[data-translation-control], .cr-translation')) {
+    bubble = bubble.cloneNode(true);
+    bubble.querySelectorAll('[data-translation-control], .cr-translation').forEach(function(el){ el.remove(); });
+  }
+  var text = bubble.textContent;
   return { kind: 'text', text: text, images: [], author: author };
 }
 
@@ -48,9 +59,13 @@ function openMsgCtx(bubble, listId, anchor, point) {
   var m = ctxTarget.msg;
   var isLatest = !!m && !ctxTarget.isUser && trailingReplyGroup(histOfList(listId)).msgs.indexOf(m) >= 0;
   var narr = !!(m && m.narr);
+  var generated = !!(m?.textImg && !m.recalled && m.role === 'assistant');
+  msgCtxMenu.querySelector('[data-act="imageInfo"]').textContent = generated ? '生图详情' : '图片详情';
   var show = ctxTarget.deleteError ? { select: true, delete: true } : narr ? { edit: true, delete: true, select: true, selBelow: true, fav: true, copy: true } : {
+    translate: canTranslateBubble(ctxTarget),
+    imageInfo: generated || canUsePhotoReference(m,charList[openingChatCharIdx]),
     quote:  !!m,
-    edit:   !!m && !m.imgSrc && !m.sticker && !m.file && !m.textImg && (!m.privateCard || m.privateCard.kind !== 'tarot'),
+    edit:   !!m && !m.forward && !m.imgSrc && !m.sticker && !m.file && !m.textImg && (!m.privateCard || m.privateCard.kind !== 'tarot'),
     recall: !!m && !m.recalled,
     // 重新生成：最新一组回复直接重新生成（旧版本留着切换）；更早的回复要先删掉后面的消息
     regen:     !!m && !genHere() && isLatest,
@@ -123,6 +138,13 @@ msgCtxMenu.addEventListener('click', function(e) {
   if (!act || !ctxTarget) return;
   var t = ctxTarget;
   closeMsgCtx();
+  if (act === 'translate') return translateBubble(t);
+  if (act === 'imageInfo') {
+    const char=charList[openingChatCharIdx];
+    if(t.msg.recalled) return;
+    if(t.msg.textImg && t.msg.role==='assistant') return openPhotoInfo(t.msg,histOfList(t.listId),char);
+    return addPhotoReference(t.msg,char,t.msg.imgSrc);
+  }
   if (act === 'fav') {
     if (t.msg && isHtmlChatFile(t.msg.file)) saveHtmlFileFavorite(t.msg, t.source, t.author);
     else addFav({ kind: t.kind, text: t.text, images: t.images, source: t.source, author: t.author, time: Date.now() });
@@ -130,7 +152,7 @@ msgCtxMenu.addEventListener('click', function(e) {
     var text = t.text || (t.images[0] || '');
     if (navigator.clipboard) navigator.clipboard.writeText(text).then(function() { showToast('✓ 已复制', 'success'); }, function() { showToast('✗ 复制失败', 'error'); });
   } else if (act === 'quote') {
-    var qt = t.msg.imgSrc ? '[图片]' : String(t.msg.content || '').replace(/〔译〕[\s\S]*$/, '').trim();
+    var qt = t.msg.forward ? '[聊天记录] ' + t.msg.forward.title : t.msg.imgSrc ? '[图片]' : String(chatOriginal(t.msg) || '').trim();
     // 角色消息里的 {{user}} / {{char}} 和气泡上显示的一样换成名字
     if (!t.isUser) qt = fillMacros(qt, charList[openingChatCharIdx]);
     setQuote({ author: t.author, text: qt.length > 60 ? qt.slice(0, 60) + '…' : qt, ref: historyMessageRef(t.msg) });
@@ -224,7 +246,7 @@ var msgEditOverlay = document.getElementById('msgEditOverlay');
 var msgEditTarget = null;
 function openMsgEdit(t) {
   msgEditTarget = t;
-  document.getElementById('msgEditText').value = t.msg.content || '';
+  document.getElementById('msgEditText').value = chatOriginal(t.msg) || '';
   msgEditOverlay.classList.add('open');
   document.getElementById('msgEditText').focus();
 }
@@ -236,9 +258,11 @@ document.getElementById('msgEditSave').addEventListener('click', function() {
   var text = ta.value.trim();
   if (!text) { shakeEl(ta); return; }
   var t = msgEditTarget;
+  separateChatTranslation(t.msg);
+  if (text !== t.msg.content) delete t.msg.zhTranslation;
   t.msg.content = text;
   if (t.msg.narr) t.bubble.textContent = fillMacros(text, charList[openingChatCharIdx]);
-  else setBubbleText(t.bubble, text, !t.isUser, t.listId === 'chatMsgList');
+  else setBubbleText(t.bubble, chatDisplayText(t.msg, t.listId === 'chatMsgList' ? charList[openingChatCharIdx]?.chatCfg?.translate !== false : undefined), !t.isUser, t.listId === 'chatMsgList');
   var wEl = t.row && t.row.querySelector('.cr-head-words');
   if (wEl) wEl.textContent = text.replace(/\s+/g, '').length + ' 字';
   saveHistories();

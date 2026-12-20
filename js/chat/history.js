@@ -11,7 +11,7 @@ function getDramaHistory(idx) { var k = charKey(idx); if (!dramaHistories[k]) dr
 var lastChatRequestMedia = new WeakMap();
 function chatCurrentTurnStart(history) {
   var start = history.length;
-  while (start > 0 && history[start - 1].role === 'user') start--;
+  while (start > 0 && history[start - 1].role === 'user' && !history[start - 1].callLog) start--;
   return start;
 }
 function chatMessagePhotos(message) {
@@ -19,10 +19,10 @@ function chatMessagePhotos(message) {
 }
 // 一条消息要保存的字段；alts 是「重新生成」留下的多个版本（每个版本是一组消息）
 function stripMsg(m, skipAlts) {
-  var o = { role: m.role, content: m.content, imgSrc: m.imgSrc, images: m.images, sticker: m.sticker, status: m.status, statusHtml: m.statusHtml, statusLined: m.statusLined, statusNotes: m.statusNotes, time: m.time,
+  var o = { role: m.role, content: m.content, imgSrc: m.imgSrc, images: m.images, forward: m.forward, sticker: m.sticker, status: m.status, statusHtml: m.statusHtml, statusLined: m.statusLined, statusNotes: m.statusNotes, time: m.time,
             quote: m.quote, recalled: m.recalled, recalledText: m.recalledText, recalledBy: m.recalledBy, recallVisibleToChar: m.recallVisibleToChar,
             voice: m.voice, transcript: m.transcript, action: m.action, recap: m.recap, pat: m.pat, patSuffix: m.patSuffix, patWho: m.patWho, cal: m.cal,
-            narr: m.narr, note: m.note, noteAI: m.noteAI, think: m.think, errs: m.errs, errTrail: m.errTrail, mcpRuns: m.mcpRuns, mcpLead: m.mcpLead, autoPrevAt: m.autoPrevAt, file: m.file, textImg: m.textImg, photo: m.photo, illus: m.illus, tg: m.tg, speaker: m.speaker, play: m.play, game: m.game, whisperChat: m.whisperChat, privateCard: m.privateCard };
+            narr: m.narr, note: m.note, noteAI: m.noteAI, think: m.think, errs: m.errs, errTrail: m.errTrail, mcpRuns: m.mcpRuns, mcpLead: m.mcpLead, autoPrevAt: m.autoPrevAt, file: m.file, textImg: m.textImg, imageInfo: m.imageInfo, photo: m.photo, illus: m.illus, tg: m.tg, speaker: m.speaker, play: m.play, game: m.game, whisperChat: m.whisperChat, privateCard: m.privateCard };
   if (m.callLog) {
     o.callLog = Object.assign({}, m.callLog);
     if (Array.isArray(m.callLog.lines)) o.callLog.lines = m.callLog.lines.map(function(line) { return Object.assign({}, line); });
@@ -33,17 +33,31 @@ function stripMsg(m, skipAlts) {
     });
     o.altIdx = m.altIdx;
   }
+  if (m.replyChanges) o.replyChanges = replyCopy(m.replyChanges);
   if (m.historyRef) o.historyRef = m.historyRef;
+  for (var key of ['faceWho','drawTags','photoVersions','photoError','photoPending','photoReason']) if (m[key]) o[key]=m[key];
   if (m.photoNotes) o.photoNotes = m.photoNotes;
   return o;
 }
 // 保存时把聊天 / 剧情记录里的临时字段去掉
 // strip 结果用 trusted 存入 store，跳过 store 内部的二次深拷贝（strip 已经创建了全新对象）
+// 重抽等待期间，模型上下文暂时摘掉旧回复，其他会话保存时仍需保留它。
+var pendingRegenerations = new WeakMap();
 function saveHistories() {
   var strip = function(all) {
     var out = {};
     Object.keys(all).forEach(function(k) {
-      out[k] = all[k].map(function(m) { return stripMsg(m); });
+      var history = all[k];
+      var pending = pendingRegenerations.get(history);
+      var snapshot = history.map(function(m) { return stripMsg(m); });
+      if (pending && pending.fromHistory) {
+        var pos = pending.previous ? history.indexOf(pending.previous) + 1 : 0;
+        if (!pos && pending.previous) pos = Math.min(pending.start, snapshot.length);
+        snapshot = snapshot.slice(0, pos).concat(pending.messages.map(function(m) { return stripMsg(m); }), pending.delivering ? [] : snapshot.slice(pos));
+      } else if (pending && history[pending.start - 1] === pending.previous) {
+        snapshot.splice(pending.start, 0, ...pending.messages.map(function(m) { return stripMsg(m); }));
+      }
+      out[k] = snapshot;
     });
     return out;
   };

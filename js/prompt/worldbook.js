@@ -39,8 +39,12 @@ var wbOpenFolders = {};   // 列表里展开的文件夹（默认全部收起）
 function wbPosition(pos) { return pos === 'after' ? 'after' : 'before'; }
 function wbImportedPlacement(entry) {
   var ext = entry.extensions || {};
-  var inChat = Number(ext.position == null ? entry.position : ext.position) === 4;
-  return { pos: inChat ? 'after' : 'before', depth: inChat ? promptDepth(ext.depth == null ? entry.depth : ext.depth) : undefined };
+  var position = ext.position == null ? entry.position : ext.position;
+  if (position == null) return { pos: wbPosition(entry.pos), depth: promptDepth(entry.depth) };
+  // 酒馆的角色描述前后都位于聊天历史之前。仅聊天内插入使用深度。
+  var inChat = Number(position) === 4 || position === 'in_chat';
+  var after = Number(position) === 1 || position === 'after_char' || position === 'after';
+  return { pos: inChat || after ? 'after' : 'before', depth: inChat ? (promptDepth(ext.depth ?? entry.depth) ?? 4) : undefined };
 }
 function normalizeWbPositions(entries) {
   var changed = false;
@@ -72,7 +76,17 @@ function wbGroups() {
     return wbFolderOrder(a.name) - wbFolderOrder(b.name);
   });
   var groups = folders.map(function(f) {
-    return { id: f.id, name: f.name, entries: wbEntries.filter(function(e) { return e.folderId === f.id; }) };
+    var entries = wbEntries.filter(function(e) { return e.folderId === f.id; });
+    var preset = typeof WB_BUILTIN !== "undefined" && WB_BUILTIN.find(function(group) { return group.name === f.name; });
+    var defaults = preset ? preset.entries : f.id === 'wf-group' && typeof WB_GROUP_ENTRIES !== 'undefined' ? WB_GROUP_ENTRIES :
+      f.id === 'wf-voice' && typeof WB_VOICE_ENTRIES !== 'undefined' ? WB_VOICE_ENTRIES : [];
+    if (defaults.length) {
+      var order = new Map(defaults.map(function(item, i) { return [item.name, i]; }));
+      entries.sort(function(a, b) {
+        return (order.get(a.name) ?? defaults.length) - (order.get(b.name) ?? defaults.length);
+      });
+    }
+    return { id: f.id, name: f.name, entries: entries };
   });
   var known = {};
   wbFolders.forEach(function(f) { known[f.id] = true; });
@@ -199,7 +213,7 @@ function renderWbList() {
       cb.className = 'pf-entry-card-body';
       var nameEl = document.createElement('div');
       nameEl.className = 'pf-entry-card-name';
-      nameEl.textContent = entry.name || '未命名';
+      nameEl.textContent = (entry.enabled === false && !entry.system ? '〔停用〕' : '') + (entry.name || '未命名');
       cb.appendChild(nameEl);
       card.appendChild(cb);
       if (entry.system) {
@@ -340,6 +354,8 @@ function openWbDetail(id, folderId) {
   wbEntryKind.querySelectorAll('.pf-radio-btn').forEach(function(b) { b.classList.toggle('selected', b.dataset.val === wbKind(entry || {})); });
   // 系统条目：只能改内容，不能删、不能改位置/类型/文件夹
   var isSys = entry && entry.system;
+  wbSwitch.hidden = wbHint.hidden = !!isSys;
+  wbEnabled.checked = !entry || entry.enabled !== false;
   wbDetailDelete.classList.toggle('hidden', !entry || isSys);
   sel.disabled = isSys;
   wbEntryName.readOnly = isSys;
@@ -353,6 +369,17 @@ function openWbDetail(id, folderId) {
 }
 
 var wbEntryKind = document.getElementById('wbEntryKind');
+document.querySelector('#wbInjectPos [data-pos="before"]').textContent = '角色前';
+document.querySelector('#wbInjectPos [data-pos="after"]').textContent = '角色后';
+var wbHint = document.createElement('div');
+wbHint.className = 'prompt-depth-hint';
+wbHint.textContent = '系统消息 · 默认、设定作背景，要求、辅助作写法要求。前后以角色资料为准，深度按消息条数计算。';
+wbEntryKind.after(wbHint);
+var wbSwitch = document.createElement('label');
+var wbEnabled = document.createElement('input');
+wbEnabled.type = 'checkbox';
+wbSwitch.append(wbEnabled, ' 启用此条目');
+wbHint.after(wbSwitch);
 wbEntryKind.querySelectorAll('.pf-radio-btn').forEach(function(btn) {
   btn.addEventListener('click', function() {
     wbEntryKind.querySelectorAll('.pf-radio-btn').forEach(function(b) { b.classList.toggle('selected', b === btn); });
@@ -389,6 +416,7 @@ wbDetailSave.addEventListener('click', function() {
     content:  wbEntryContent.value.trim(),
     folderId: document.getElementById('wbEntryFolder').value,
     kind:     (wbEntryKind.querySelector('.pf-radio-btn.selected') || {}).dataset.val || '',
+    enabled:  wbEnabled.checked,
     pos:      wbPositionPicker.pos
   };
   var entry = null;
@@ -520,26 +548,36 @@ function wbFollowsModel(entry, model) {
     return id.trim() === model;
   });
 }
-function getActiveWbEntries(char, hist, drama) {
-  var wb = charWbOf(char, drama);
-  var ids = wb.ids;
-  var folders = wb.folders;
-  var model = wbFollowModel(char);
-  if (!ids.length && !folders.length && !model) return [];
-  var known = {};
-  wbFolders.forEach(function(f) { known[f.id] = true; });
-  // 关键词只在最近 6 条里你说的话（和开场旁白）中找：角色自己提到的不算，免得 TA 提一次 → 触发 → 又提一次，反复绕着同一个设定说
-  var recent = hist.slice(-6).filter(function(m) { return m.role === 'user'; })
-    .map(function(m) { return typeof m.content === 'string' ? m.content : ''; }).join('\n').toLowerCase();
-  return wbEntries.filter(function(e) {
-    if (e.system) return false;   // 系统条目由 getSystemWbEntries 单独注入
-    var fid = (e.folderId && known[e.folderId]) ? e.folderId : WB_NONE;
-    var linked = ids.indexOf(e.id) >= 0 || folders.indexOf(fid) >= 0;
-    if ((!linked && !wbFollowsModel(e, model)) || !e.content) return false;
-    if (!e.keywords) return true;
-    return e.keywords.split(/[,，]/).some(function(k) {
-      k = k.trim().toLowerCase();
-      return k && recent.indexOf(k) >= 0;
-    });
+function getActiveWbEntries(char, hist, drama, report, settings) {
+  var wb=charWbOf(char,drama), model=wbFollowModel(char), known=new Set(wbFolders.map(function(f){return f.id;}));
+  var scans=new Map(), active=[];
+  var options=new Map((Array.isArray(settings?.books)?settings.books:[]).filter(Boolean).map(function(o){return [o.id,o];}));
+  if(report){report.books=[];report.scans=[];}
+  wbEntries.forEach(function(e,index){
+    var fid=known.has(e.folderId)?e.folderId:WB_NONE;
+    var bound=wb.ids.includes(e.id)||wb.folders.includes(fid), auto=wbFollowsModel(e,model);
+    var opt=!drama && !e.system && options.get(e.id);
+    var n=Math.max(1,Math.min(100,Math.floor(Number(opt?.scan)||6))), order=Number(opt?.order)||0;
+    var reason='', hit=false;
+    if(e.system){hit=!!e.content;reason=hit?'系统常驻':'系统空条目';}
+    else if(!bound&&!auto) reason='未绑定';
+    else if(e.enabled===false) reason='世界书条目已停用';
+    else if(opt?.off) reason='预设已停用';
+    else if(!e.content) reason='正文为空';
+    else if(!e.keywords){reason='常驻';hit=true;}
+    else {
+      if(!scans.has(n)){
+        var text=hist.slice(-n).filter(function(m){return m.role==='user'&&!m.recalled;})
+          .map(function(m){return typeof m.content==='string'?m.content:'';}).join('\n');
+        scans.set(n,text.toLowerCase());
+        if(report) report.scans.push({n:n,text:text.length>4000?text.slice(0,4000)+'…〔截取〕':text});
+      }
+      var key=e.keywords.split(/[,，]/).map(function(k){return k.trim();}).find(function(k){return k&&scans.get(n).includes(k.toLowerCase());});
+      hit=!!key;reason='近 '+n+' 条 · '+(key?'命中「'+key+'」':'未命中');
+    }
+    if(hit&&!e.system) active.push({e:e,index:index,order:order});
+    if(report) report.books.push({id:e.id,name:e.name,active:hit,linked:!!(bound||auto)&&!e.system,
+      reason:(!bound&&auto&&!e.system?'跟随模型 · ':'')+reason});
   });
+  return active.sort(function(a,b){return a.order-b.order||a.index-b.index;}).map(function(x){return x.e;});
 }

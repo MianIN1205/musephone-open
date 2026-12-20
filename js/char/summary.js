@@ -18,7 +18,7 @@ function roundsAsText(rounds, char) {
     return r.map(function(m) {
       var c = m.recalled ? (m.role === 'user' && m.recallVisibleToChar === true ? msgTextForAI(m) : '[撤回了一条消息]') : m.imgSrc ? '[图片]'
         : m.voice ? '[语音]' + (m.transcript || '')
-        : String(m.content || '').replace(/〔译〕[\s\S]*$/, '').trim();
+        : String(chatOriginal(m) || '').trim();
       if (m.quote && !m.recalled) c = '（引用 ' + m.quote.author + '：' + m.quote.text + '）' + c;
       var who = m.role === 'user' ? uName : (char.isGroup && m.speaker && typeof groupLabel === 'function' ? (groupLabel(charList[findCharIdx(m.speaker)]) || cName) : cName);
       return who + '：' + c;
@@ -37,6 +37,9 @@ function summarizeRounds(idx, from, to) {
     { role: 'user', content: source }
   ];
   return callApiOnce(msgs, char).then(function(text) {
+    // 总结可能晚于历史重生成返回，原文已经变化时丢弃旧结果。
+    var current = chatHistories[char.id];
+    if (!current || !charList.includes(char) || roundsAsText(splitRounds(current).slice(from, to), char) !== source) return null;
     var mem = getCharMemory(char);
     var item = { id: genFeedId('m'), text: text.trim(), from: from, to: to, time: Date.now(), sourceHash: hubHash(source) };
     mem.summaries.push(item);

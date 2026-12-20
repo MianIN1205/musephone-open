@@ -44,11 +44,46 @@ function replySeparators(text) {
   return String(text || '').split(/(```[\s\S]*?(?:```|$))/).map(function(part, i) {
     if (i % 2) return part;   // 代码块不动
     part = part.replace(/\x60?(?:\\?[|｜¦][ \t]*){3,}\x60?/g, '|||');
-    // 模型经常只写 || 分条：行首恰好 2 个竖线（后面不紧跟第 3 个）也当分隔符
-    part = part.replace(/(^|\n)[ \t]*(?:\\?[|｜¦]){2}(?![|｜¦])[ \t]*/gm, '$1|||');
-    return part;
+    // 保留代码、链接和成对剧透，识别漏写一根竖线的对话。
+    return part.split(/(\x60[^\x60\n]*\x60|https?:\/\/\S+|<[^>]+>)/g).map(function(chunk, j) {
+      if (j % 2) return chunk;
+      return chunk.split('\n').map(function(line) {
+        // 两侧都有正文、两处分隔符内外都有空格时，按连续三段对话处理。
+        var multi = /\S[ \t]+[|｜¦]{2}[ \t]+[^|｜¦\n]*\S[ \t]+[|｜¦]{2}[ \t]+\S/.test(line);
+        if (!multi && /(?:^|\s)[|｜¦]{2}[^|｜¦\n]+[|｜¦]{2}(?=\s|$|[，。！？])/.test(line)) return line;
+        if (/^\s*(?:\\?[|｜¦]){2}(?![|｜¦])/.test(line)) return line.replace(/^\s*(?:\\?[|｜¦]){2}\s*/, '|||');
+        if (/[=;{}]|&&|\b(?:if|return|while|const|let|var)\b/.test(line)) return line;
+        return line.replace(/([^|｜¦\s])([ \t]*)[|｜¦]{2}(?![|｜¦])([ \t]*)(?=\S)/g, function(all, prev, before, after, pos) {
+          var left = line.slice(0, pos + 1), right = line.slice(pos + all.length);
+          if (!/[\u3400-\u9fff\u3040-\u30ff]/.test(line) &&
+              !(/[A-Za-z]{2,}[.!?]?$/.test(left) && /^[A-Z][a-z]/.test(right))) return all;
+          return prev + '|||';
+        });
+      }).join('\n');
+    }).join('');
   }).join('');
 }
+// 一段漏写分隔符时，用下一条译标前的换行或动作恢复原文边界。
+function chatTranslationPairs(text) {
+  if (typeof text !== 'string' || !text.includes('〔译〕') || text.includes('\x60\x60\x60') || msgHtmlLike(text)) return [text];
+  var groups = text.split('〔译〕'), main = groups.shift().trim(), result = [];
+  for (var i = 0; i < groups.length; i++) {
+    var tr = groups[i].trim(), next = '';
+    if (i < groups.length - 1) {
+      var boundary = tr.search(/\s*\*[^*\n]+\*\s*\S/);
+      if (boundary < 0) boundary = tr.indexOf('\n');
+      if (boundary < 0) boundary = tr.search(/(?<=[。！？!?])\s*(?=[ぁ-んァ-ンA-Za-z])/);
+      if (boundary < 0) return [text];
+      next = tr.slice(boundary).trim();
+      tr = tr.slice(0,boundary).trim();
+      if (!tr || !next) return [text];
+    }
+    result.push((main ? main + '\n' : '') + '〔译〕' + tr);
+    main = next;
+  }
+  return result;
+}
+
 function splitPrivateChatParts(text) {
   var normal = replySeparators(text);
   var result = [];
@@ -57,7 +92,16 @@ function splitPrivateChatParts(text) {
       var html = /^\x60{3}html[ \t]*\r?\n([\s\S]*?)\x60{3}$/i.exec(part);
       result.push(html && msgHtmlLike(html[1]) ? html[1].trim() : part);
     } else {
-      result.push.apply(result, splitReplyParts(part));
+      splitReplyParts(part).forEach(function(chunk) {
+        chunk = cleanChatMarks(chunk);
+        if (!chunk) return;
+        chatTranslationPairs(chunk).forEach(function(pair) {
+          var last = result[result.length - 1];
+          if (/^〔译〕/.test(pair) && last && !last.includes('〔译〕') && !msgHtmlLike(last) && !last.startsWith('\x60\x60\x60')) {
+            result[result.length - 1] += '\n' + pair;
+          } else result.push(pair);
+        });
+      });
     }
   });
   return result;
@@ -72,8 +116,177 @@ function splitReplyParts(text) {
   });
   return parts.map(function(part) { return part.trim(); }).filter(Boolean);
 }
+// 每个回复版本只保存这次写入的差异。旧消息没有差异时不推测、不清理。
+function replyCopy(value) {
+  return value == null ? null : JSON.parse(JSON.stringify(value));
+}
+function replySame(a, b) {
+  return JSON.stringify(a == null ? null : a) === JSON.stringify(b == null ? null : b);
+}
+function replyMemoryValue(m) {
+  if (!m) return null;
+  var record = Object.assign({}, m);
+  // 向量可重建，读取次数与同步标记独立于回复内容。
+  ['emb', 'embModel', 'replyHits', 'lastReplyAt'].forEach(function(k) { delete record[k]; });
+  return replyCopy(record);
+}
+function replyTrackMemory(changes, m, isNew) {
+  if (!changes || changes.some(function(d) { return d.kind === 'memory' && d.id === m.id; })) return;
+  changes.push({kind:'memory', id:m.id, before:isNew ? null : replyMemoryValue(m)});
+}
+function replyStateStart(char) {
+  return replyCopy({emoState:char.emoState, intimacy:char.intimacy, selfFacts:char.selfFacts || [], followUps:char.followUps || []});
+}
+function replyStateFinish(char, before, changes) {
+  changes.forEach(function(d) {
+    if (d.kind === 'memory') d.after = replyMemoryValue((memStore[char.id] || []).find(function(m) { return m.id === d.id; }));
+  });
+  ['emoState', 'intimacy'].forEach(function(k) {
+    if (!replySame(before[k], char[k])) changes.push({kind:k, before:before[k] || null, after:replyCopy(char[k])});
+  });
+  ['selfFacts', 'followUps'].forEach(function(k) {
+    var prev = before[k], next = char[k] || [];
+    function key(v) { return k === 'selfFacts' ? v : v.id; }
+    prev.forEach(function(v, i) {
+      if (!next.some(function(x) { return key(v) === key(x); })) changes.push({kind:k, before:v, after:null, index:i});
+    });
+    next.forEach(function(v, i) {
+      if (!prev.some(function(x) { return key(v) === key(x); })) changes.push({kind:k, before:null, after:replyCopy(v), index:i});
+    });
+  });
+}
+// 只在当前值仍等于版本写入值时切换，保留后续手动编辑。
+function applyReplyChanges(char, message, undo, temporary) {
+  if (!char || !message || !Array.isArray(message.replyChanges)) return;
+  var changes = message.replyChanges.slice();
+  if (undo) changes.reverse();
+  changes.forEach(function(d) {
+    if (d.detached) return;
+    var from = undo ? d.after : d.before, to = undo ? d.before : d.after;
+    var k = d.kind, list, at;
+    function conflict() { if (!temporary) d.detached = true; }
+    if (k === 'emoState' || k === 'intimacy') {
+      if (!replySame(char[k], from)) return conflict();
+      if (to) char[k] = replyCopy(to);
+      else delete char[k];
+      return;
+    }
+    if (k === 'memory') {
+      list = memStore[char.id] || (memStore[char.id] = []);
+      at = list.findIndex(function(m) { return m.id === d.id; });
+      if (!replySame(replyMemoryValue(list[at]), from)) return conflict();
+      if (!to) { if (at >= 0) list.splice(at, 1); }
+      else if (at >= 0) {
+        var old = list[at], restored = replyCopy(to);
+        ['emb','embModel','replyHits','lastReplyAt'].forEach(function(key) {
+          if (old[key] !== undefined) restored[key] = old[key];
+        });
+        list[at] = restored;
+      } else if (!list.some(function(m) { return m.text === to.text && m.scene === to.scene && !!m.tl === !!to.tl; })) list.push(replyCopy(to));
+      else return conflict();
+      return;
+    }
+    if (k === 'day') {
+      if (!memDayValid(d.date)) return;
+      var book = memDays[char.id] || (memDays[char.id] = { days:{}, periods:[] });
+      var day = book.days[d.date] || (book.days[d.date] = {notes:[]});
+      list = day.notes;
+      at = list.findIndex(function(n) { return replySame(n, d.after); });
+      if (at >= 0 && at < (day.reviewed || 0)) return conflict();
+    } else if (k === 'selfFacts' || k === 'followUps') {
+      list = char[k] || (char[k] = []);
+      var value = from || to;
+      at = list.findIndex(function(x) { return k === 'selfFacts' ? x === value : x.id === value.id; });
+    } else return;
+    if (!replySame(list[at], from)) return conflict();
+    if (to) list.splice(d.index, 0, replyCopy(to));
+    else if (at >= 0) list.splice(at, 1);
+  });
+  if (!temporary) {
+    if (changes.some(function(d) { return d.kind === 'memory'; })) saveMemStore();
+    if (changes.some(function(d) { return d.kind === 'day'; })) saveMemDays(char, memDayBook(char));
+    saveCharList();
+  }
+}
+
+// 逆序撤销旧分支的变化。只在同步构造请求、提交完整回复期间使用副本。
+function withHistoryRewind(char, hist, pending, run, commit) {
+  var id = char.id;
+  memList(id);
+  var memories = memStore[id], days = memDays[id], original = {};
+  var keys = ['selfFacts','followUps','emoState','intimacy','memory'];
+  keys.forEach(function(k) { original[k] = char[k]; });
+  var kept = false;
+  try {
+    keys.forEach(function(k) {
+      if (char[k]) char[k] = k === 'memory' ? Object.assign({}, char[k]) : replyCopy(char[k]);
+    });
+    memStore[id] = (memories || []).map(function(m) { return Object.assign({}, m); });
+    if (days) memDays[id] = replyCopy(days);
+    for (var i = pending.messages.length - 1; i >= 0; i--) {
+      var item = pending.messages[i];
+      if (item.role === 'assistant' && item.replyChanges) applyReplyChanges(char, item, true, true);
+    }
+    var mem = char.memory;
+    if (mem && Array.isArray(mem.summaries) && Number.isInteger(pending.completeRounds)) {
+      mem.summaries = mem.summaries.filter(function(s) {
+        if (!s.sourceHash || !Number.isInteger(s.to) || s.to <= pending.completeRounds) return true;
+        mem.upTo = Math.min(mem.upTo || 0, s.from || 0);
+        return false;
+      });
+      mem.upTo = Math.min(mem.upTo || 0, pending.completeRounds);
+    }
+    var result = run();
+    kept = commit && result && result.length > 0;
+    return result;
+  } finally {
+    if (!kept) {
+      keys.forEach(function(k) { if (original[k] === undefined) delete char[k]; else char[k] = original[k]; });
+      if (memories) memStore[id] = memories; else delete memStore[id];
+      if (days) memDays[id] = days; else delete memDays[id];
+      if (commit) hist.length = pending.start;
+    }
+    if (commit) {
+      saveMemStore();
+      if (memDays[id] || days) saveMemDays(char, memDayBook(char));
+      saveCharList();
+    }
+  }
+}
+
+// 重抽请求期间旧版仍在存档中。只在同步拼接提示词时临时移开旧版的变化。
+// 仅前移程序追加的说明，保留世界书、预设、媒体与聊天的相对顺序。
+function orderPrivateReplyRules(all, boundary, index) {
+  if (!Number.isInteger(index) || index < 0 || index >= boundary ||
+      all.slice(boundary).some(function(m) { return m.role !== 'system'; })) return all;
+  return all.slice(0,index).concat(all.slice(boundary), all.slice(index,boundary));
+}
+
+function buildReplyContext(idx, hist, session) {
+  var pending = pendingRegenerations.get(hist), first = pending && pending.messages[0];
+  if (pending && pending.fromHistory) {
+    return withHistoryRewind(charList[idx], hist, pending, function() { return buildMsgs(idx, hist, session); }, false);
+  }
+  if (!first || !first.replyChanges) return buildMsgs(idx, hist, session);
+  var char = charList[idx], id = char.id, memories = memStore[id], days = memDays[id];
+  var fields = ['selfFacts','followUps','emoState','intimacy'], original = {};
+  memList(id);
+  memories = memStore[id];
+  try {
+    fields.forEach(function(k) { original[k] = char[k]; if (Array.isArray(char[k])) char[k] = char[k].slice(); });
+    memStore[id] = (memories || []).slice();
+    if (days) memDays[id] = replyCopy(days);
+    applyReplyChanges(char, first, true, true);
+    return buildMsgs(idx, hist, session);
+  } finally {
+    fields.forEach(function(k) { if (original[k] === undefined) delete char[k]; else char[k] = original[k]; });
+    if (memories) memStore[id] = memories; else delete memStore[id];
+    if (days) memDays[id] = days; else delete memDays[id];
+  }
+}
+
 function replyTakeTags(char, text) {
-  REPLY_TAGS.forEach(function(t) { if (t.take && typeof window[t.take] === 'function') text = window[t.take](char, text); });
+  REPLY_TAGS.forEach(function(t) { if (t.take && t.take !== 'lifeTakeTags' && typeof window[t.take] === 'function') text = window[t.take](char, text); });
   return text;
 }
 
@@ -87,6 +300,9 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
     return token + (protectedFiles.length - 1) + '\uE001';
   });
   var th = takeThink(masked);
+  var sc = charOfHistory(hist), sDrama = !!(sc && dramaHistories[sc.id] === hist);
+  var scenePair = sDrama && takeWritingTranslation(th.text);
+  if (scenePair) th.text = scenePair.source;
   if (processVisible) th.text = processVisible(th.text);
   var outFiles = [];
   var fileToken = new RegExp(token + '(\\d+)\uE001', 'g');
@@ -104,7 +320,6 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
   var st = takeStatus(raw);
   raw = st.text; status = st.status;
   // 状态栏：聊天和剧情按各自选中的规则提取并渲染。
-  var sc = charOfHistory(hist), sDrama = !!(sc && dramaHistories[sc.id] === hist);
   var sLook = sc && (chatHistories[sc.id] === hist || (sDrama && statusOnFor(sc, true))) ? statusLookFor(sc, sDrama) : null;
   var systemStatus = !sDrama && sc && chatHistories[sc.id] === hist && typeof isSystemStatus === 'function' && isSystemStatus(sc);
   var sSpec = !systemStatus && sLook && sLook.statusOn ? statusSpec(sLook) : null;
@@ -123,22 +338,17 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
   // 内置助手的操作块（添加世界书、改样式…）单独成为确认卡片
   var actions = [];
   if (typeof extractAssistantActions === 'function') raw = extractAssistantActions(hist, raw, actions);
-  // 角色悄悄记下的记忆：存进记忆库，不显示
+  // 先分离标签，待确认本次有可交付消息后再执行。
+  var memories = [], life = [], emotions = [];
+  if (sc) raw = raw.replace(/<(待关心|已关心|补人设)(?:\s[^>]*)?>([\s\S]*?)(?:<\/\1>|$)/g, function(tag) { life.push(tag); return ''; });
   if (typeof memExtractTags === 'function') {
-    var hc = charOfHistory(hist);
-    raw = memExtractTags(hc, raw, hc && dramaHistories[hc.id] === hist ? 'drama' : 'chat', hist);
+    raw = raw.replace(MEM_TAG_RE, function(tag) { memories.push(tag); return ''; });
   }
-  // v0.5 暮色感知：从回复中提取情绪标签 → 推动情绪状态机
   var twilightPrivate = sc && !sc.builtinAssistant && !sc.isGroup && chatHistories[sc.id] === hist;
   if (twilightPrivate && typeof emoExtractTag === 'function') {
-    var plainReply = emoExtractTag(sc, raw);
-    // 没写情绪标签时，保留已有的正文回退。
-    if (plainReply === raw) {
-      var guessedEmotion = emoGuessFromText(plainReply);
-      if (guessedEmotion) emoMerge(sc, guessedEmotion, 2);
-    }
-    raw = plainReply;
+    raw = raw.replace(EMO_TAG_RE, function(tag) { emotions.push(tag); return ''; });
   }
+  var moodText = raw;
   // 聊天窗口关了动描：新回复里 *星号* 包住的动作描写直接去掉（已经存下的消息不动）
   var rc = charOfHistory(hist);
   if (rc && headStatus && chatHistories[rc.id] === hist) {
@@ -167,7 +377,12 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
   if (rc && chatHistories[rc.id] === hist && typeof voiceSplitParts === 'function') parts = voiceSplitParts(parts);
   // 聊天窗口：像微信那样一句一个气泡（每次回复条数设成 1 的角色除外）
   var formatChat = rc && chatHistories[rc.id] === hist && !charBigBubble(rc);
-  if (formatChat && (!privateChat || splitReplyParts(raw).length <= 1)) parts = chatSplitLines(parts, privateChat);
+  if (formatChat && privateChat) {
+    var limit = Number(rc.chatCfg?.replyMax || DEFAULT_CHAT_CFG.replyMax);
+    var single = splitReplyParts(raw).length <= 1;
+    if (limit > 1 && single && !/https?:|www\.|[\x60]/i.test(raw)) parts = chatSplitLines(parts, true);
+    parts = privateBubbleParts(parts, limit, single);
+  } else if (formatChat) parts = chatSplitLines(parts, false);
   // 聊天窗口：<撤回>…</撤回> 拆成单独一条，先显示两秒再变成撤回提示
   if (rc && chatHistories[rc.id] === hist) parts = splitRecallParts(parts,
     Object.assign({}, DEFAULT_CHAT_CFG, rc.chatCfg || {}).recallOn &&
@@ -179,6 +394,7 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
   var added = parts.map(function(p) {
     return typeof p === 'string' ? { role: 'assistant', content: p, time: now } : Object.assign({ role: 'assistant', time: now }, p);
   });
+  if (scenePair?.translation && added.length === 1) saveWritingTranslation(added[0], added[0].content, scenePair.translation);
   if (added.length && status && !systemStatus) {
     added[added.length - 1].status = status;
     if (sLook && typeof statusBodyOf === 'function') statusBodyOf(sc, sLook, added[added.length - 1]);   // 收到时就画好存起来，以后打开面板直接用
@@ -188,12 +404,28 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
   actions.forEach(function(a) { added.push({ role: 'assistant', content: '', action: a, time: now }); });
   calItems.forEach(function(c) { added.push({ role: 'assistant', content: '', cal: c, time: now }); });
   outFiles.forEach(function(f) { added.push({ role: 'assistant', content: '[发了一个文件：《' + f.name + '》]', file: f, time: now }); });
-  if (illus && isDramaHist && typeof imgUse === 'function' && imgUse('drama') === 'gen') added.push({ role: 'assistant', content: '[配图] ' + illus, textImg: illus, illus: true, time: now });
+  if (illus && isDramaHist && typeof imgUse === 'function' && imgUse('drama') === 'gen') added.push({ role: 'assistant', content: '[配图] ' + splitDrawing(illus).desc, textImg: splitDrawing(illus).desc, faceWho:splitDrawing(illus).who, drawTags:splitDrawing(illus).tags, illus: true, time: now });
   var pc = charOfHistory(hist);
   if (patBack && pc && chatHistories[pc.id] === hist && Object.assign({}, DEFAULT_CHAT_CFG, pc.chatCfg || {}).patOn) added.push({ role: 'assistant', content: '', pat: 'user', time: now });
   // ── 第三阶段：写入记录、渲染、触发后续动作 ──
+  var changes = [], stateBefore = null;
+  if (added.length && sc) {
+    var pending = pendingRegenerations.get(hist);
+    if (pending && !pending.fromHistory) applyReplyChanges(sc, pending.messages[0], true);
+    stateBefore = replyStateStart(sc);
+    if (life.length) lifeTakeTags(sc, life.join('\n'));
+    if (memories.length) memExtractTags(sc, memories.join('\n'), sDrama ? 'drama' : 'chat', hist, changes);
+    if (twilightPrivate && typeof emoExtractTag === 'function') {
+      if (emotions.length) emoExtractTag(sc, emotions.join('\n'));
+      else {
+        var guessedEmotion = emoGuessFromText(moodText);
+        if (guessedEmotion) emoMerge(sc, guessedEmotion, 2);
+      }
+    }
+  }
   if (firstMeta && added[0]) Object.assign(added[0], firstMeta);
   added.forEach(function(m) {
+    if (!sDrama) separateChatTranslation(m, sc?.chatCfg?.translate !== false);
     hist.push(m);
     if (list) renderHistMsg(m, list, empty);
     else delete m._flash;   // 没在看这个对话：回来时直接是撤回提示
@@ -209,6 +441,10 @@ function commitAssistantReply(hist, raw, list, empty, firstMeta, processVisible)
       lastStatusMsg.statusLined = false;
     }
     saveCharList();
+  }
+  if (stateBefore) {
+    replyStateFinish(sc, stateBefore, changes);
+    if (changes.length) added[0].replyChanges = changes;
   }
   if ((status || (systemStatus && added.length)) && typeof refreshStatusPanel === 'function') refreshStatusPanel();
   // 照片、配图：生图模式下排队画出来（画好前先是文字图片）
@@ -246,6 +482,14 @@ function crRevealOneByOne(list, mark, shown) {
     if (i >= groups.length || !dots.parentNode) { dots.remove(); return; }
     var gr = groups[i];
     setTimeout(function() {
+      // 切换角色或重绘列表后，旧计时器不可再往当前列表插入打字气泡。
+      if (dots.parentNode !== list || gr.some(function(e) { return e.parentNode !== list; })) {
+        groups.slice(i).forEach(function(group) {
+          group.forEach(function(e) { if (e.parentNode === list) e.style.display = ''; });
+        });
+        dots.remove();
+        return;
+      }
       gr.forEach(function(e) { e.style.display = ''; });
       list.insertBefore(dots, gr[gr.length - 1].nextSibling);
       if (list._away && typeof crPillPaint === 'function') { (list._newRows = list._newRows || []).push(gr[0]); crPillPaint(list); }
@@ -286,13 +530,17 @@ function splitChatActions(text) {
 function chatSplitLines(parts, privateChat) {
   var out = [];
   parts.forEach(function(p) {
-    if (typeof p !== 'string' || msgHtmlLike(p)) { out.push(p); return; }   // 带 HTML 的整条不拆，免得拆坏
+    if (typeof p !== 'string' || msgHtmlLike(p) || p.includes('\x60\x60\x60')) { out.push(p); return; }   // 带 HTML 的整条不拆，免得拆坏
     p = p.replace(new RegExp(ACTION_SRC_ML, 'g'), function(a) { return a.replace(/\s*\n+\s*/g, ' '); });   // *动作* 中间换了行的接回一行
     var lines = p.split(/\n+/).map(function(l) { return l.trim(); }).filter(Boolean);
     // 只有 (1h)、(read)、（已读）这种记号的行不要：角色偶尔学着标时间 / 已读，小手机自己会显示隔了多久
     lines = lines.filter(function(l) { return !CHAT_MARK_RE.test(l); }).map(function(l) {
       return /\*\s*[\u4e00-\u9fff][^*]*$/.test(l.replace(actionRe(), '')) ? l + '*' : l;   // 动作只写了前半个星号（忘了收尾）的补上；颜文字里的星号不管
     });
+    if (p.indexOf('〔译〕') !== p.lastIndexOf('〔译〕') && !p.trim().startsWith('〔译〕')) {
+      chatTranslationPairs(p).forEach(function(pair) { out.push(pair); });
+      return;
+    }
     var hasTr = lines.some(function(l) { return /^〔译〕/.test(l); });
     // 没说完的行接上下一行
     var segs = [], buf = '';
@@ -324,8 +572,64 @@ function chatSplitLines(parts, privateChat) {
 // 再把太碎的小段拼回去，每条尽量不超过 CHAT_BUBBLE_MAX 字。引号、括号里面不断开；有链接、表情包、翻译的不动
 var CHAT_BUBBLE_SPLIT = 30;   // 超过这么多字才帮着拆
 var CHAT_BUBBLE_MAX = 20;     // 拆开后每条尽量不超过这么多字
-var CHAT_MARK_RE = /^(?:[(（\[【]\s*(?:read|已读|未读|\d+\s*(?:h|hr|hrs|hours?|min|mins|m|s|d|天|小时|分钟|分|秒)(?:\s*later)?)\s*[)）\]】]\s*)+$/i;
-function chatSplitLong(p) {
+var CHAT_MARK_RE = /^(?:[(（\[【]\s*(?:(?:typing|stopped(?:\s+typing)?|正在输入(?:中)?|停止输入|已停止输入|输入中|read|已读|未读)[.。…]*|\d+\s*(?:h|hr|hrs|hours?|min|mins|m|s|d|天|小时|分钟|分|秒)(?:\s*later)?)\s*[)）\]】]\s*)+$/i;
+// 只清理独占一行的状态。正文里的括号、代码和 HTML 原样保留。
+function cleanChatMarks(text, live) {
+  if (msgHtmlLike(text) || text.includes('\x60\x60\x60')) return text;
+  var lines = text.split('\n');
+  return lines.filter(function(line, i) {
+    var s = line.trim();
+    if (CHAT_MARK_RE.test(s) || (live && CHAT_MARK_RE.test(s.replace(/[|｜¦]{1,2}$/, '')))) return false;
+    // 单气泡预览可能收到半个状态，等括号闭合或确认是普通文字再显示。
+    if (live && i === lines.length - 1 && /^[(（\[【][^）)\]】]{0,28}$/.test(s)) return false;
+    return true;
+  }).join('\n').trim();
+}
+// 补分句只使用剩余的文字气泡名额。保留模型的显式分隔和媒体位置。
+function privateBubbleParts(parts, max, autoSplit) {
+  var clean = [];
+  function plain(t) {
+    return typeof t === 'string' && !/[\x60<>]|https?:|www\.|\[表情包|〔译〕/i.test(t) && !msgHtmlLike(t) && !ACTION_LINE_RE.test(t);
+  }
+  for (var p of parts) {
+    var last = clean[clean.length-1];
+    if (plain(last) && plain(p) && /^(?:[Qq][aAwWvVuU][Qq]|[OoUu][wW][OoUu]|[Tt][AaWw][Tt]|[〃„,，.˶ ]*([^\s\d\p{Script=Han}])[-_~～^˘ˇˍˬ˯﹀ㅡ‿︿﹏ᴗω▽△口Ддᵕᵔ˙·.ー]\1[.。!！ ]*|[（(](?=[^()（）]{0,14}[•ω▽◕╥ಥд≧≦￣])[^()（）\p{Script=Han}]{1,15}[)）][づو]?)$/u.test(p.trim()) && !/[a-zA-Z]{4}/.test(p)) {
+      clean[clean.length-1] += ' ' + p.trim();
+    } else clean.push(p);
+  }
+  // 仅合并同一段文本被程序拆出的句子，不跨媒体、动描和显式分隔。
+  if ((autoSplit || max === 1) && max > 0 && clean.length > max && clean.every(plain)) {
+    var groups = [], step = Math.ceil(clean.length/max);
+    for (var i=0; i<clean.length; i+=step) groups.push(clean.slice(i,i+step).join(' '));
+    clean = groups;
+  }
+  var spare = max - clean.filter(t=>typeof t==='string' && !ACTION_LINE_RE.test(t)).length;
+  return clean.flatMap(t=>{
+    if (spare > 0 && typeof t === 'string' && t.length > 48 && t.includes('〔译〕') && !t.includes('"') && !/[\x60<>*]|https?:|www\.|[「」“”《》（）()]/i.test(t)) {
+      var pair = readChatTranslation({role:'assistant',content:t});
+      if (pair && !pair.source.includes('\n') && !pair.text.includes('\n')) {
+        var cut = s => s.split(/(?<=[。！？!?])(?=[^。！？!?])/u).map(x=>x.trim()).filter(Boolean);
+        var orig = cut(pair.source), zh = cut(pair.text);
+        if (orig.length > 1 && orig.length === zh.length && orig.length <= spare+1 &&
+            orig.every((line,i)=>/[\p{L}\p{N}]/u.test(line) && /[\p{L}\p{N}]/u.test(zh[i]))) {
+          spare -= orig.length-1;
+          return orig.map((line,i)=>line+'\n〔译〕'+zh[i]);
+        }
+      }
+    }
+    if (spare <= 0 || !plain(t) || t.length <= 48) return [t];
+    var pieces = chatSplitLong(t, true);
+    var result = [], buf = '', target = Math.max(32, Math.ceil(t.length/(spare+1)));
+    for (var piece of pieces) {
+      if (buf.length >= target && piece.length >= 6 && result.length < spare) { result.push(buf); buf=''; }
+      buf += piece;
+    }
+    if (buf) result.push(buf);
+    spare -= result.length-1;
+    return result.map(x=>x.trim());
+  });
+}
+function chatSplitLong(p, privateMode) {
   var m = p.match(new RegExp('^((?:' + ACTION_SRC + '\\s*)*)([\\s\\S]*)$')), lead = m[1], body = m[2].trim();
   if (body.length <= CHAT_BUBBLE_SPLIT || !/[\u4e00-\u9fff]/.test(body) || /https?:|\[表情包|〔译〕|<\/?[a-z撤日]/i.test(body)) return [p];
   // 切成小段：在句末标点后、或者（引号外的）逗号顿号分号后断开，标点留在前一段
@@ -340,13 +644,22 @@ function chatSplitLong(p) {
     var next = body[i + 1] || '';
     var endSentence = /[。！？!?～~]/.test(ch) && !/[。！？!?～~」』”’）)]/.test(next);
     var endClause = /[，、；,;]/.test(ch);
-    if (depth === 0 && (endSentence || endClause)) { pieces.push({ t: buf, hard: endSentence }); buf = ''; }
+    // 中文长句有时只用空格停顿。保留引号、动作和英文词组内部的空格。
+    var pause = privateMode && /[ \u3000]/.test(ch) && /[\u4e00-\u9fff”」】）]/.test(body[i-1]) && /^[ \u3000]*[\u4e00-\u9fff]/.test(body.slice(i+1));
+    // 无标点的中文优先在转折、承接处断开，长串纯汉字才按长度兜底。
+    if (privateMode && !depth && buf.length >= 16 && /[\u4e00-\u9fff]/.test(ch) &&
+        (/^(?:但是|不过|然后|所以|其实|只是|而且|要不|要是|再说|我觉得|你看|更离谱|赶紧|先把)/.test(body.slice(i+1,i+5)) ||
+         (buf.length >= 36 && /^[\u4e00-\u9fff]{36,}$/.test(buf) && /^[\u4e00-\u9fff]{8}/.test(body.slice(i+1,i+9))))) {
+      pieces.push({t:buf}); buf=''; continue;
+    }
+    if (depth === 0 && (endSentence || endClause || pause)) { pieces.push({ t: buf, hard: endSentence }); buf = ''; }
   }
   if (buf.trim()) pieces.push({ t: buf, hard: true });
+  if (privateMode) return pieces.map(pc=>pc.t);
   // 拼回去：一句话（到句末标点）没超过上限就整句一条；超过了才在逗号处断
   var chunks = [], cur = '';
   pieces.forEach(function(pc) {
-    var t = pc.t.trim();
+    var t = pc.t.trimStart();
     if (!t) return;
     if (cur && (cur + t).length > CHAT_BUBBLE_MAX) { chunks.push(cur); cur = ''; }
     cur += t;
@@ -354,7 +667,7 @@ function chatSplitLong(p) {
   });
   if (cur) chunks.push(cur);
   // 句尾的逗号、顿号、分号去掉；只剩一两个字的并到下一条前面
-  chunks = chunks.map(function(c) { return c.replace(/[，、；,;]+$/, '').trim(); }).filter(Boolean);
+  chunks = chunks.map(function(c) { return c.trim().replace(/[，、；,;]+$/, '').trim(); }).filter(Boolean);
   var merged = [];
   chunks.forEach(function(c) {
     var last = merged[merged.length - 1];
@@ -453,6 +766,8 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   var hist = getActiveHistory(openingChatCharIdx);
   var replyCharIdx = openingChatCharIdx;
   var replyChar = charList[replyCharIdx];
+  var rewind = pendingRegenerations.get(hist);
+  if (!rewind || !rewind.fromHistory) rewind = null;
   var isGrp = !!(replyChar && replyChar.isGroup);   // 群聊：一次写全群，按「名字：」拆给每个成员（js/chat/group.js）
   var isChatView = hist === getChatHistory(replyCharIdx);
   var gKey = genKey(replyChar, isChatView);
@@ -547,6 +862,12 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     var lead = !toolAnchor && toolRun.entries.length ? toolRun : null;
     var added = (isGrp && isChatView) ? groupCommitReply(replyChar, hist, processVisible(takeThink(text).text), list)
       : commitAssistantReply(hist, text, list, null, lead ? { mcpLead: lead } : null, processVisible);
+    ppFinish(historySession, text, added);
+    if (rewind && historySession.recalledMemories) {
+      var activeMemories = new Map((memStore[replyChar.id] || []).map(function(m) { return [m.id, m]; }));
+      historySession.recalledMemories = historySession.recalledMemories.map(function(m) { return activeMemories.get(m.id); }).filter(Boolean);
+    }
+    if (added.length) memRecordTurn(historySession);
     if (dateChanges && added.length) saveImportantDates(replyChar, importantDates, dateChanges);
     if (lead && added.length && generation.toolNotice) {
       var provisional = generation.toolNotice;
@@ -559,7 +880,7 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     if (isChatView && !isGrp && added.length && typeof peekCaughtDone === 'function') peekCaughtDone(replyChar);   // 发现查手机的事已经提过了
     // 假流式（用户要的）：回复是一次性整段到的（接口不是边写边出、没冒过预览气泡），聊天窗口里也一条一条蹦出来
     if (list && isGrp && isChatView && added.length > 1) crRevealOneByOne(list, mark, shownCount);   // 群聊天里大家一条条说
-    else if (list && isChatView && bubbleStream && typeof assistCfg !== 'undefined' && assistCfg.fakeStream && added.length > Math.max(1, shownCount)) crRevealOneByOne(list, mark, shownCount);
+    else if (list && isChatView && bubbleStream && !liveBubbles && chatPace === 'auto' && added.length > Math.max(1, shownCount)) crRevealOneByOne(list, mark, shownCount);
     else if (list) crStick(list);
     if (!showing && added.length && replyChar) {
       chatUnread[replyChar.id] = (chatUnread[replyChar.id] || 0) + added.length;
@@ -577,10 +898,25 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   // 这些气泡只是预览，回复完整收到后换成正式的消息（拆法和 commitAssistantReply 一样，看起来不会跳）
   // ── sendMsg 预览流：边生成边冒气泡（聊天窗口） ──
   var rcCfg = Object.assign({}, DEFAULT_CHAT_CFG, (replyChar && replyChar.chatCfg) || {});
+  // 发起时固定本次显示节奏，不改变接口请求。
+  var chatPace = typeof assistCfg === 'undefined' ? 'auto' : assistCfg.chatPace || (assistCfg.fakeStream ? 'auto' : 'live');
   var bubbleStream = !isGrp && isChatView && rcCfg.replyMax > 1 && !(typeof charBigBubble === 'function' && charBigBubble(replyChar));   // 仿siya 不一句句冒出来
-  var previewRows = [], previewParts = [], previewTimer = 0, previewAt = 0;
+  // 只按浏览器实际能显示的进度判断。整段返回在下一帧前就会交付，无须先画临时气泡。
+  var previewRows = [], previewParts = [], previewFrame = 0;
+  var pendingPreview = '', paintedText = '', liveBubbles = false;
+  function schedulePreview(text) {
+    pendingPreview = text;
+    if (paintedText && text !== paintedText) liveBubbles = true;
+    if (previewFrame || !text) return;
+    previewFrame = requestAnimationFrame(function() {
+      previewFrame = 0;
+      if (ctrl.signal.aborted || !typing.row.parentNode || !roomOpen()) return;
+      paintedText = pendingPreview;
+      previewStream(pendingPreview);
+    });
+  }
   function clearPreview() {
-    clearTimeout(previewTimer);
+    cancelAnimationFrame(previewFrame); previewFrame = 0;
     previewRows.forEach(function(r) { (r._actionNotes || []).forEach(function(x) { x.remove(); }); r.remove(); });
     previewRows = []; previewParts = [];
   }
@@ -601,22 +937,18 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     if (!same) clearPreview();
     var list = typing.row.parentNode;
     if (!list) return;
-    // 一次只冒一条，和上一条隔一会儿（接口一下子给了好几句时也一条条出来，用户要的「假流式」）；没轮到的过一会儿再来
-    // 设置里开了「回复一条条蹦出来」才这样，关着时写好一句就出一句（以前的样子）
-    var fake = typeof assistCfg !== 'undefined' && assistCfg.fakeStream;
-    clearTimeout(previewTimer);
-    var wait = fake && previewParts.length ? crBubbleGap(previewParts[previewParts.length - 1]) - (Date.now() - previewAt) : 0;
-    if (wait > 0) { previewTimer = setTimeout(function() { previewStream(shown); }, wait); return; }
-    for (var i = previewParts.length, upto = fake ? previewParts.length + 1 : parts.length; i < parts.length && i < upto; i++) {
+    // 一次收到多条时先显示首条，后续内容确实跨帧到达时立即跟上。
+    var pace = !liveBubbles && chatPace === 'auto';
+    var upto = pace ? Math.min(1, parts.length) : parts.length;
+    for (var i = previewParts.length; i < upto; i++) {
       previewParts.push(parts[i]);
       if (typeof parts[i] !== 'string' || !parts[i]) continue;
-      var r = appendMsg('ai', parts[i], false, list);
+      var previewText = rcCfg.translate ? parts[i] : chatOriginal({role:'assistant',content:parts[i]});
+      var r = appendMsg('ai', previewText, false, list);
       r.row.classList.add('cr-stream-preview');
       previewRows.push(r.row);
       list.appendChild(typing.row);   // 「正在输入」一直在最下面
-      previewAt = Date.now();
     }
-    if (parts.length > previewParts.length) previewTimer = setTimeout(function() { previewStream(shown); }, crBubbleGap(previewParts[previewParts.length - 1]));
   }
 
   // ── sendMsg 请求发起：组装消息、调用 llmRequest、回查重试 ──
@@ -624,10 +956,17 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
   function finishStream() {
     endGen();
     if (!aiText.trim()) throw new Error('未收到回复内容');
-    var added = deliver(aiText);
+    if (rewind && (ctrl.signal.aborted || charOfHistory(hist) !== replyChar ||
+        hist.length !== rewind.start || hist[rewind.start - 1] !== rewind.previous)) {
+      throw new DOMException('记录已变化或已停止', 'AbortError');
+    }
+    var added = rewind ? withHistoryRewind(replyChar, hist, rewind, function() {
+      rewind.delivering = true;
+      return deliver(aiText);
+    }, true) : deliver(aiText);
     if (!added.length) throw new Error('模型返回了内容，但没有可显示的回复');
-    if (isChatView) maybeAutoSummarize(replyCharIdx);
     if (onDone) onDone(added);
+    if (isChatView) maybeAutoSummarize(replyCharIdx);
   }
   // 开了 MCP 时把工具交给模型；用工具的过程显示在打字气泡里
   var mcpTools = (!isGrp && typeof mcpActiveTools === 'function') ? mcpActiveTools() : [];
@@ -645,19 +984,39 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     if (typeof cotModeFor === 'function') cfg.cot = cotModeFor(replyChar, !isChatView);   // 这个角色这个窗口的思考方式（llm.js 的 llmThinkOff 看它）
     // 群聊开了「成员各用自己的模型」：一个个人单独问一遍，拼成一段再按「名字：」拆（js/chat/group.js）
     if (isGrp && isChatView && typeof groupSoloOn === 'function' && groupSoloOn(replyChar)) return groupSoloText(replyChar, hist, ctrl.signal, webPage);
-    var msgs = buildMsgs(replyCharIdx, hist, historySession);
+    var msgs = buildReplyContext(replyCharIdx, hist, historySession);
+    var replyBoundary = msgs.length;
     if (webPage) msgs.push.apply(msgs, webPage);
     var currentTurn = hist.slice(chatCurrentTurnStart(hist));
     var records = historyQuotes(hist, currentTurn);
     var question = currentTurn.filter(function(m) { return !m.recalled && !m.note && !m.imgSrc && !m.file; }).map(function(m) { return m.voice ? m.transcript || '' : m.content; }).join(' ');
     var correctingOldTopic = isChatView && historyCorrectingTopic(question);
-    if (!correctingOldTopic && !records.length && (isGrp || !isChatView || historyQueryKind(question)) &&
+    var skipLookup = correctingOldTopic || declinesPhotoRead(question);
+    if (isChatView && !isGrp && !skipLookup && !records.length &&
+        !currentTurn.some(function(m){ return m.imgSrc || m.file || m.quote; })) {
+      var requested = requestedChatPhoto(hist, question, currentTurn);
+      if (requested) records.push(requested);
+    }
+    var attached = historySession.fileBodies;
+    var blockedFile = typeof declinesFileRead === 'function' && declinesFileRead(question);
+    var namedFile = typeof chatFileNamed === 'function' && chatFileNamed(question);
+    if (blockedFile && (namedFile || historyQueryKind(question) === 'file' || records.some(r => r.message.file))) {
+      records = records.filter(r => !r.message.file);
+      skipLookup = true;
+    }
+    if (!skipLookup && !records.length && !blockedFile && typeof chatRequestedFiles === 'function' && question && !currentTurn.some(m => m.quote || m.file || m.imgSrc)) {
+      var olderFiles = chatRequestedFiles(hist.slice(0,hist.length-currentTurn.length),
+        currentTurn.filter(m => !m.recalled && !m.note && !m.whisperChat));
+      olderFiles.filter(m => !attached?.has(m)).slice(-3).forEach(m => records.push({message:m,query:question}));
+    }
+    if (namedFile && !records.length && !attached?.size) skipLookup = true;
+    if (!skipLookup && !namedFile && !records.length && !(attached?.size && historyQueryKind(question)==='file') && (isGrp || !isChatView || historyQueryKind(question)) &&
         /以前|之前|前几天|上次|那天|昨[天晚]|前天|刚才|发过|说过|查过|那张|那段|那份|哪条|原图/.test(question)) {
       var hit = searchChatHistory(hist, question, currentTurn);
       if (hit) records.push(hit);
     }
-    var baseMsgs = withHistoryPhotoRules(withChatHistoryReads(msgs, records, cfg, historySession, question), historySession);
-    var canRecall = !isGrp && !correctingOldTopic && hist.length > currentTurn.length;
+    var baseMsgs = withHistoryPhotoRules(withChatHistoryReads(msgs.slice(), records, cfg, historySession, question), historySession);
+    var canRecall = !isGrp && !skipLookup && hist.length > currentTurn.length;
     if (canRecall) baseMsgs = baseMsgs.concat({ role: 'system', content:
       '如果需要确认当前对话中某条旧记录，而眼前没有足够资料，可以先只输出 <回查记录>能定位原记录的关键词（如 昨天 奶茶 图片）</回查记录>，收到回查结果后再回答。每次回复只能查一次。若已有找回的记录可回答，直接继续。没找到或不确定时请说明。' });
     var errorContext = isChatView && !isGrp && typeof replyErrorContext === 'function' ? replyErrorContext(hist) : null;
@@ -666,8 +1025,15 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     if (archiveContext) baseMsgs.push(archiveContext);
     var preparation = cotRules(!isChatView, replyChar);
     var rules = [].concat(isChatView ? chatFormatRules(replyChar, importantDates) : dramaFormatRules(replyChar), preparation);
+    if (!isChatView) rules.push({role:'system',content:writingHint('本幕对白（按说话顺序列出译文）')});
     var replyFocus = isChatView && !isGrp && currentTurn.length ? '直接回应用户最后一轮的话。背景只在能帮助当前话题时用上。除非对方请你确认或引用，只需接话，不必把对方刚说的内容换一种说法再说一遍。' +
       (correctingOldTopic ? ' 用户正在纠正串话。承认接错后，回到眼前的话题；不确定在问什么就问一句，别猜用户还说了别的话。' : '') : '';
+    if (replyFocus) {
+      if (correctingOldTopic || records.length || currentTurn.some(function(m){return m.imgSrc || m.file;}) || /截图|谁发的|原图/.test(question))
+        replyFocus += ' 截图、转发和文件里的署名或自称只属于材料内部。区分发送者、画面中说话的人和当前对话双方。被纠正时撤回误认，不另编来源、操作或动机。仅有描述时别声称看过原图。';
+      if (correctingOldTopic || errorContext || /bug|报错|回查|排查|修了|故障|提示词|系统机制/i.test(question))
+        replyFocus += ' 对反馈先回应具体现象。只说能从现有材料核实的内容，别猜后台触发条件、代码改动或修复难度，也别用安慰和生活提醒岔开问题。';
+    }
     if (replyFocus) rules.push({ role: 'system', content: promptBlock('本轮重点', fillMacros(replyFocus, replyChar)) });
     var replyTools = records.some(function(record) { return record.tool; }) && !/重新|最新|现在.*查/.test(question) ? [] : mcpToolsForTurn(mcpTools, question);
     var offeredTools = new Set(replyTools.map(function(tool) { return tool.name; }));
@@ -676,7 +1042,10 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     imageFallback: isChatView && !isGrp,
     signal: ctrl.signal,
     onVoiceNotes: function(sent) { historySession.sentVoices = sent; },
-    onRequestMedia: function(counts) { lastChatRequestMedia.set(hist, { time: Date.now(), counts: counts }); },
+    onRequestMedia: function(counts, sent, system) {
+      lastChatRequestMedia.set(hist, { time: Date.now(), counts: counts });
+      ppCapture(hist, historySession, isChatView ? "聊天" : "剧情", counts, traceSource, sent, system);
+    },
     cfg: cfg,
     tools: replyTools,
     callTool: replyTools.length ? function(name, args) {
@@ -693,20 +1062,24 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
       aiText = full;
       typing.bubble.classList.remove('cr-tool-status');
       if (isGrp && isChatView) { scrollLive(); return; }   // 群聊天：收完再一条条出来，中间只显示「正在输入」；群剧情整段流出来
+      if (!isGrp && chatPace === 'full') return;
       // 导入的酒馆状态栏那段不在聊天里冒出来
       var live = takeThink(aiText, true);
       // 有回复前准备时，先等分隔标签或最终正文，免得缺开头的思考在流式气泡里闪出来。
       var liveText = statusStreamCut(replyChar, preparation.length && !live.tagged ? '' : live.text, !isChatView);
       // 操作块不直接显示原始代码，写完后会变成确认卡片
+      if (!isChatView) liveText = takeWritingTranslation(liveText).source.replace(/<译文?$/, '');
       var hidden = replyHideTags(liveText);   // 标签表里的都先藏掉
       var shown = hidden.replace(/<mphone-action>[\s\S]*?(<\/mphone-action>|$)/g, '⚙️').trim();
       if (bubbleStream && shown.indexOf('⚙️') < 0) {
         // 聊天窗口：写完的句子一个一个冒出来，打字气泡保持小点
         if (started) { typing.bubble.innerHTML = '<div class="typing-dots"><span></span><span></span><span></span></div>'; started = false; }
-        previewStream(hidden);
+        schedulePreview(hidden);
       } else {
         if (!started) { typing.bubble.innerHTML = ''; started = true; }
-        typing.bubble.textContent = splitReplyParts(shown).join('\n');
+        var visible = splitReplyParts(shown);
+        if (isChatView) visible = visible.map(function(part) { return cleanChatMarks(part, true); }).filter(Boolean);
+        typing.bubble.textContent = visible.join('\n').replace(/〔译〕[^\n]*|〔译?$/g, '');
       }
       scrollLive();
     }
@@ -714,20 +1087,28 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     function requestRules() {
       return historySession.voices.length ? rules.concat({ role: 'system', content: '只对带转写编号且真的听清的原音，在正常回复末尾附 <语音记录>{"v1":"实际听到的原话"}</语音记录>。用原音旁的编号，尽量逐字转写；听不清就省略，不能根据上下文补写。' }) : rules;
     }
-    return llmRequest(baseMsgs.concat(requestRules()), options).then(function(text) {
+    function requestMessages(base) {
+      var all = base.concat(requestRules());
+      return isChatView && !isGrp ? orderPrivateReplyRules(all, replyBoundary, historySession.replyRuleIndex) : all;
+    }
+    var traceSource = requestMessages(baseMsgs);
+    return llmRequest(traceSource, options).then(function(text) {
       var lookup = canRecall && takeThink(text).text.match(/<回查记录>([\s\S]*?)<\/回查记录>/);
       if (!lookup) return text;
       var hit = searchChatHistory(hist, lookup[1], currentTurn);
       var all = hit && !records.some(function(record) { return record.message === hit.message && record.tool === hit.tool; }) ? records.concat(hit) : records;
-      var reread = withHistoryPhotoRules(withChatHistoryReads(msgs, all, cfg, historySession, question), historySession);
+      var reread = withHistoryPhotoRules(withChatHistoryReads(msgs.slice(), all, cfg, historySession, question), historySession);
       reread.push({ role: 'system', content: hit ? '本轮已完成回查。请直接回答，不再输出回查标签。' :
         '本轮回查未找到唯一匹配的历史记录。需要时请用户确认是哪一份，不要猜记录内容，也不要再输出回查标签。' });
       if (errorContext) reread.push(errorContext);
       if (archiveContext) reread.push(archiveContext);
       aiText = '';
+      paintedText = pendingPreview = ''; liveBubbles = false;
       clearPreview();
       typing.bubble.textContent = '正在回看聊天记录…';
-      return llmRequest(reread.concat(requestRules()), Object.assign({}, options, { tools: null, callTool: null }));
+      if (historySession.ppRound) historySession.ppRound.steps.push(hit ? "已回查旧记录" : "回查无唯一结果");
+      traceSource = requestMessages(reread);
+      return llmRequest(traceSource, Object.assign({}, options, { tools: null, callTool: null }));
     });
   })
   .then(function(full) {
@@ -735,8 +1116,9 @@ function sendMsg(userText, requestOnly, onDone, onFailure) {
     finishStream();
   })
   .catch(function(err) {
+    if (historySession.ppRound) historySession.ppRound.failed = true;
     endGen();
-    if (onFailure && err.name !== 'AbortError') {
+    if (onFailure && (rewind || err.name !== 'AbortError')) {
       typing.row.remove();
       clearPreview();
       onFailure(err, cfg);
@@ -761,11 +1143,15 @@ function regenerateLast() {
   var g = trailingReplyGroup(hist);
   if (!g.msgs.length) { showToast('没有可以重新生成的回复', 'error'); return; }
   if (genHere()) { showToast('正在回复中', 'error'); return; }
+  if (g.msgs.some(function(item) { return item._genning; })) {
+    showToast('图片生成中，请稍后重新生成回复', 'plain');
+    return;
+  }
   var first = g.msgs[0];
-  var alts = first.alts ? first.alts.slice() : [cloneGroup(g.msgs)];
-  if (first.alts) alts[first.altIdx] = cloneGroup(g.msgs);
+  var alts = first.alts ? first.alts.slice() : [];
   var oldGroup = g.msgs;
   var preceding = hist[g.start - 1];
+  pendingRegenerations.set(hist, {start:g.start, previous:preceding, messages:oldGroup});
   hist.splice(g.start, g.msgs.length);
   renderRoomLists(openingChatCharIdx);
   function restoreOriginal() {
@@ -776,10 +1162,12 @@ function regenerateLast() {
     return appChatRoom.classList.contains('active') && openingChatCharIdx >= 0 && getActiveHistory(openingChatCharIdx) === hist;
   }
   sendMsg('', true, function(added) {
+    pendingRegenerations.delete(hist);
     if (!charOfHistory(hist)) return;
     if (!added.length) {
       restoreOriginal();
     } else {
+      alts[first.alts ? first.altIdx : 0] = cloneGroup(oldGroup);
       alts.push(cloneGroup(added));
       added[0].alts = alts;
       added[0].altIdx = alts.length - 1;
@@ -787,6 +1175,7 @@ function regenerateLast() {
     saveHistories();
     if (stillVisible()) renderRoomLists(openingChatCharIdx);
   }, function(err, cfg) {
+    pendingRegenerations.delete(hist);
     if (!charOfHistory(hist)) return;
     restoreOriginal();
     errRemember(hist, err, cfg, { anchor: oldGroup[oldGroup.length - 1], operation: 'regenerate' });

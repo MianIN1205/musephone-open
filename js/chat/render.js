@@ -111,9 +111,27 @@ function setBubbleText(bubble, content, isAi, isChat) {
     var speaker = roomChar && roomChar.isGroup && crRowSpeaker ? charList[findCharIdx(crRowSpeaker)] : null;
     content = speaker ? fillMacros(content, speaker, roomChar) : fillMacros(content, roomChar);
   }
+  if (!isChat) content = dramaTransform(content, isAi ? 'assistant' : 'user', charList[openingChatCharIdx], 'display');
   if (msgHtmlLike(content)) { bubble.classList.remove('cr-action-only'); setBubbleHtml(bubble, content); return; }
   bubble.classList.remove('cr-html-bubble');
   bubble.classList.add('cr-text-bubble');
+  if (isAi && isChat && content.includes('〔译〕')) {
+    var pairs = chatTranslationPairs(content);
+    if (pairs.length > 1) {
+      bubble.replaceChildren();
+      bubble._actions = { before: [], after: [] };
+      pairs.forEach(function(pair) {
+        var block = document.createElement('div');
+        block.textContent = pair.split('〔译〕')[0].trim();
+        var translation = document.createElement('span');
+        translation.className = 'cr-translation';
+        translation.textContent = pair.split('〔译〕')[1].trim();
+        block.appendChild(translation);
+        bubble.appendChild(block);
+      });
+      return;
+    }
+  }
   var i = isAi ? content.indexOf('〔译〕') : -1;
   var main = i < 0 ? content : content.slice(0, i).trim();
   var big = isAi && isChat && typeof charBigBubble === 'function' && charBigBubble(charList[openingChatCharIdx]);   // 仿siya：动作留在气泡里
@@ -127,6 +145,7 @@ function setBubbleText(bubble, content, isAi, isChat) {
   if ((!isChat || big) && !onlyAction && DRAMA_DQ_RE.test(parts.text)) fillDramaText(bubble, parts.text);
   else bubble.textContent = parts.text;
   bubble._actions = parts;
+
   if (i >= 0) {
     var tr = document.createElement('span');
     tr.className = 'cr-translation';
@@ -219,7 +238,7 @@ function addDramaHead(row, bubble, m) {
 }
 // 剧情窗口里引号中的对话包成 .cr-dq：文本框风格给它换颜色（像酒馆美化那样一眼分出说话和叙述），气泡格式不加颜色；
 // *动作* 包成 .cr-act（星号留着），仿siya 给它浅紫色。聊天窗口用了仿siya 时也这样包（动作留在气泡里）
-var DRAMA_DQ_RE = new RegExp('(“[^”\\n]*”|「[^」\\n]*」|"[^"\\n]*"|' + ACTION_SRC + ')');
+var DRAMA_DQ_RE = new RegExp('(“[^“”]*”|「[^「」]*」|『[^『』]*』|‘[^‘’]*’|"[^"\\n]*"|' + ACTION_SRC + ')');
 function fillDramaText(el, text) {
   el.textContent = '';
   String(text).split(DRAMA_DQ_RE).forEach(function(part, i) {
@@ -286,16 +305,21 @@ function renderHistMsgContent(m, list, empty) {
   }
   var role = m.role === 'user' ? 'user' : 'ai';
   crRowSpeaker = role === 'ai' ? m.speaker || null : null;
-  var r = m.privateCard ? appendPrivatePlusCard(role, m, list, empty) : (m.game && typeof appendGameMsg === 'function') ? appendGameMsg(role, m, list, empty)
+  var r = m.forward && !m.recalled ? appendForwardCard(role, m, list, empty) : m.privateCard ? appendPrivatePlusCard(role, m, list, empty) : (m.game && typeof appendGameMsg === 'function') ? appendGameMsg(role, m, list, empty)
         : (m.play && typeof appendPlayMsg === 'function') ? appendPlayMsg(role, m, list, empty)   // 群里的投票 / 抽奖 / 红包（js/chat/group-play.js）
         : (m.file && typeof appendFileMsg === 'function') ? appendFileMsg(role, m, list, empty)
         : (m.textImg && !m.imgSrc && typeof appendTextImgMsg === 'function') ? appendTextImgMsg(role, m, list, empty)
         : m.imgSrc ? appendImgMsg(role, m.imgSrc, list, empty, m.images)
         : (m.sticker && typeof appendStickerMsg === 'function') ? appendStickerMsg(role, m, list, empty)
         : role === 'user' && chatSharedLink(m.content) ? appendSharedLinkMsg(role, m, list, empty)
-        : appendMsg(role, m.content, false, list, empty);
+        : appendMsg(role, chatDisplayText(m, list.id === "chatMsgList" ? charList[openingChatCharIdx]?.chatCfg?.translate !== false : undefined), false, list, empty);
   crRowSpeaker = null;
   r.row._msg = m;
+  if (list.id !== "chatMsgList" && r.bubble && m.zhTranslation?.separate && m.zhTranslation.source === m.content.trim()) {
+    r.bubble.querySelector('[data-translation-control]')?.remove();
+    appendTranslation(r.bubble, (m.speaker && charList[findCharIdx(m.speaker)]) || charList[openingChatCharIdx], m.content, m.zhTranslation);
+  }
+  if (m.textImg && r.bubble) photoTools(m,r.bubble);
   r.row._extras = thinkBar ? [thinkBar] : [];
   if (toolLead) r.row._mcpNotes = [toolLead];
   // 群聊：换了一个人说话时，头像旁边写上名字（js/chat/group.js）
@@ -455,7 +479,7 @@ function appendAltSwitch(list, m) {
 function trailingReplyGroup(hist) {
   var i = hist.length, last = hist[i - 1];
   var userRecalled = function(m) { return m.recalled && m.recalledBy !== 'char'; };
-  if (!last || last.role !== 'assistant' || userRecalled(last) || last.voice || last.imgSrc) return { start: i, msgs: [] };
+  if (!last || last.role !== 'assistant' || userRecalled(last) || last.voice || (last.imgSrc && !last.textImg)) return { start: i, msgs: [] };
   i--;
   while (i > 0 && last.time && hist[i - 1].role === 'assistant' && !userRecalled(hist[i - 1]) && hist[i - 1].time === last.time) i--;
   return { start: i, msgs: hist.slice(i) };
@@ -475,9 +499,17 @@ function switchAlt(m, dir) {
   if (g.msgs[0] !== m) { showToast('只能切换最新一条回复的版本', 'error'); return; }
   var to = m.altIdx + dir;
   if (to < 0 || to >= m.alts.length) return;
+  if (g.msgs.some(function(item) { return item._genning; })) {
+    showToast('图片生成中，请稍后切换版本', 'plain');
+    return;
+  }
+  var owner = charOfHistory(hist);
+  applyReplyChanges(owner, m, true);
+  m.alts[m.altIdx] = cloneGroup(g.msgs);
   var group = cloneGroup(m.alts[to]);
   group[0].alts = m.alts;
   group[0].altIdx = to;
+  applyReplyChanges(owner, group[0], false);
   hist.splice(g.start, g.msgs.length);
   Array.prototype.push.apply(hist, group);
   saveHistories();
@@ -550,7 +582,11 @@ function renderThinkBar(m, list) {
   head.textContent = '💭 思考';
   var body = document.createElement('div');
   body.className = 'cr-think-body';
-  body.textContent = m.think;
+  var wrapped = '<thinking>' + m.think + '</thinking>';
+  var output = list.id === 'dramaMsgList' ? dramaTransform(wrapped, 'assistant', charList[openingChatCharIdx], 'display') : wrapped;
+  if (!output) return null;
+  if (output !== wrapped && msgHtmlLike(output)) setBubbleHtml(body, output);
+  else body.textContent = output === wrapped ? m.think : output.replace(/^<thinking>|<\/thinking>$/g, '');
   head.addEventListener('click', function() { bar.classList.toggle('open'); });
   bar.appendChild(head);
   bar.appendChild(body);
@@ -643,6 +679,77 @@ function appendQuoteBlock(list, quote, role) {
   q.textContent = quote.author + '：' + fillMacros(quote.text, charList[openingChatCharIdx]);   // 以前存下的引用可能还带着 {{user}}
   list.appendChild(q);
   return q;
+}
+
+function forwardPreview(m) {
+  var f = m.forward;
+  return [f.title + '记录'].concat(f.lines.slice(0, 3).map(function(line) {
+    var text = line.split('\n')[0];
+    return text.length > 26 ? text.slice(0, 25) + '…' : text;
+  }), ['聊天记录 · ' + f.lines.length + ' 条' + (m.images ? ' · ' + m.images.length + ' 张图片' : '')]);
+}
+
+function appendForwardCard(role, m, list, empty) {
+  var row = appendMsg(role, '', false, list, empty);
+  var card = document.createElement('button');
+  card.type = 'button';
+  card.className = 'cr-record-card';
+  var lines = forwardPreview(m);
+  lines.forEach(function(line, i) {
+    var node = document.createElement(i === 0 ? 'strong' : i === lines.length - 1 ? 'small' : 'span');
+    node.textContent = line;
+    card.appendChild(node);
+  });
+  card.onclick = function() {
+    if (!msgSelecting()) openForwardRecord(m);
+  };
+  row.bubble.appendChild(card);
+  return row;
+}
+
+function openForwardRecord(m) {
+  var panel = document.createElement('div'), box = document.createElement('section');
+  panel.className = 'cr-record-overlay';
+  panel.setAttribute('role','dialog');
+  panel.setAttribute('aria-label',m.forward.title + '记录');
+  panel.appendChild(box);
+  var head = document.createElement('header'), close = document.createElement('button');
+  close.textContent = '关闭';
+  close.type = 'button';
+  head.textContent = m.forward.title + '记录';
+  head.appendChild(close);
+  box.appendChild(head);
+  function dismiss() { panel.remove(); }
+  close.onclick = dismiss;
+  panel.onclick = function(e) { if (e.target === panel) dismiss(); };
+  panel.onkeydown = function(e) { if (e.key === 'Escape') dismiss(); };
+  var photos = chatRecordImageSources(m), cursor = 0;
+  m.forward.lines.forEach(function(line, i) {
+    var part = document.createElement('article');
+    var label = document.createElement('b'), body = document.createElement('div');
+    var at = line.indexOf('：');
+    label.textContent = at < 0 ? '' : line.slice(0,at);
+    body.textContent = line.slice(at+1);
+    part.appendChild(label);
+    part.appendChild(body);
+    var count = m.forward.counts[i], start = cursor;
+    if (count) {
+      var grid = document.createElement('div');
+      grid.className = 'cr-record-grid';
+      photos.slice(start,start+count).forEach(function(src,j) {
+        var image = document.createElement('img');
+        image.src = src;
+        image.alt = '图片 ' + (j+1);
+        image.onclick = function() { openImgViewer(src,{photos:photos,index:start+j,source:m.forward.title}); };
+        grid.appendChild(image);
+      });
+      part.replaceChild(grid,body);
+      cursor += count;
+    }
+    box.appendChild(part);
+  });
+  document.body.appendChild(panel);
+  close.focus();
 }
 
 function appendImgMsg(role, imgSrc, targetListEl, targetEmptyEl, images) {

@@ -66,7 +66,7 @@ function groupFill(g, text) {
   });
 }
 // 【场景规则 · 群聊】群成员、各自人设与称呼、群世界书和聊天历史。
-function buildGroupMsgs(g, history, preview) {
+function buildGroupMsgs(g, history, preview, session) {
   var isDrama = !!(history && typeof dramaHistories !== 'undefined' && dramaHistories[g.id] === history);
   var members = groupMembers(g), acc = resolveCharAccount(g);
   var sys = typeof skeletonGlobalText === 'function' ? skeletonGlobalText(isDrama ? '剧情' : '群聊', true) : getSystemPrompt();
@@ -77,6 +77,8 @@ function buildGroupMsgs(g, history, preview) {
     var honor = groupHonor(g, c) ? '（头衔：' + groupHonor(g, c) + '）' : '';
     var s = '【' + displayName + '】' + (realName && realName !== displayName ? '（本名：' + realName + '）' : '') + honor + tags + '\n' + (persona ? fillMacros(persona, c, g) : '（没有写人设）');
     if ((c.selfFacts || []).length) s += '\n聊天里补充过的设定：' + c.selfFacts.join('；');
+    var language = characterLanguageRule(c, g);
+    if (language) s += '\n' + language;
     if (c.userNickname) s += '\nTA 对{{user}}的称呼：' + c.userNickname;
     var imp = typeof impressionFor === 'function' ? impressionFor(c.userImpressions, acc.uid) : '';
     if (imp) s += '\nTA 对{{user}}的印象：' + imp;
@@ -97,7 +99,7 @@ function buildGroupMsgs(g, history, preview) {
   msgs.push({ role: 'system', content: promptBlock('场景规则', groupFill(g, [groupScene, nowLine].filter(Boolean).join('\n\n'))) });
   // 世界书：按「是谁的」分开放（用户问过不适合某个角色怎么办）：所有成员都关联的是大家的背景；
   // 只有部分人关联的标明只和 TA 们有关，别的角色不知道、不用。同一条只放一次
-  var seen = {}, wbList = [], ruleSeen = {}, wbRuleList = [], depthEntries = [], wbAfter = [];
+  var seen = {}, wbList = [], ruleSeen = {}, wbRuleList = [], depthEntries = [], wbBefore = [], wbAfter = [];
   [g].concat(members).forEach(function(c) {   // 群自己关联的（便捷拓展栏里选的）算大家都知道
     if (typeof getActiveWbEntries !== 'function') return;
     getActiveWbEntries(c, history, isDrama && !!c.dramaWb).forEach(function(e) {
@@ -116,7 +118,7 @@ function buildGroupMsgs(g, history, preview) {
       else if (seen[k].owners.indexOf(c) < 0) seen[k].owners.push(c);
     });
   });
-  if (wbRuleList.length && typeof WB_RULE_WRAP !== 'undefined') msgs.push({ role: 'system', content: promptBlock('世界书', groupFill(g, WB_RULE_WRAP + '\n\n' + wbRuleList.join('\n\n'))) });
+  if (wbRuleList.length && typeof WB_RULE_WRAP !== 'undefined') wbBefore.push({ role: 'system', content: promptBlock('世界书', groupFill(g, WB_RULE_WRAP + '\n\n' + wbRuleList.join('\n\n'))) });
   var wbGroups = {}, wbOrder = [];
   wbList.forEach(function(w) {
     var key = w.owners.length >= members.length ? '' : w.owners.map(groupLabel).join('、');
@@ -132,7 +134,7 @@ function buildGroupMsgs(g, history, preview) {
   wbOrder.forEach(function(key) {
     var head = key ? '【只和 ' + key + ' 有关的背景】下面这些是 ' + key + ' 那边的设定，只有 TA 心里清楚、只用在 TA 身上；群里其他角色不知道这些，也不要让他们用上。\n\n'
                    : '【大家都知道的背景】\n\n';
-    msgs.push({ role: 'system', content: promptBlock('世界书', groupFill(g, WB_WRAP + '\n\n' + head + wbGroups[key].join('\n\n'))) });
+    wbBefore.push({ role: 'system', content: promptBlock('世界书', groupFill(g, WB_WRAP + '\n\n' + head + wbGroups[key].join('\n\n'))) });
   });
   var notice = (g.groupCfg && g.groupCfg.notice || '').trim();
   if (notice) msgs.push({ role: 'system', content: promptBlock('群公告', groupFill(g, '【群公告】（置顶在群里，所有人都看过、都知道，大家照着它来）\n' + notice)) });
@@ -168,24 +170,25 @@ function buildGroupMsgs(g, history, preview) {
   }
   if (rounds.length > cc.attention) msgs.push({ role: 'system', content: promptBlock('本轮重点', groupFill(g, '【注意力】下面的记录里，重点看最近 ' + cc.attention + ' 个回合；更早的只作背景。')) });
   var hist = [].concat.apply([], rounds);
+  var fileBodies = typeof withChatFileBody === 'function' ? filesContextFor(hist, session) : null;
   var richFrom = Math.max(0, hist.length - 20), out = [];
   hist.forEach(function(m, i) {
     if (m.role === 'assistant') {
       var who = m.speaker ? charList[findCharIdx(m.speaker)] : null;
       var line = m.whisperChat ? msgTextForAI(m) : (isDrama && !who ? msgTextForAI(m) : (who ? groupNick(g, who) : names[0] || '群友') + '：' + msgTextForAI(m));
+      if (fileBodies) line = withChatFileBody(line, m, fileBodies);
       var last = out[out.length - 1];
       var media = preview && !m.recalled ? promptPreviewMedia(m) : null;
       if (last && last.role === 'assistant' && !media && !last.previewMedia) last.content += '\n' + line;
       else out.push({ role: 'assistant', content: line, previewMedia: media });
     } else {
-      var entry = { role: 'user', content: msgContentForAI(m, i >= richFrom, g) };
+      var entry = { role: 'user', content: fileBodies ? withChatFileBody(msgContentForAI(m, i >= richFrom, g), m, fileBodies) : msgContentForAI(m, i >= richFrom, g) };
       if (preview && !m.recalled) entry.previewMedia = promptPreviewMedia(m);
       out.push(entry);
     }
   });
-  var fileSys = typeof filesContextFor === 'function' ? filesContextFor(hist) : null;
-  if (preview) wbAfter.forEach(function(m) { m.previewZone = 'after'; });
-  return orderPromptBeforeHistory(msgs).concat(fileSys ? promptTaggedRules('用户发送的文件', [fileSys]) : [], placePromptDepth(out, depthEntries, preview), wbAfter);
+  if (preview) wbBefore.concat(wbAfter).forEach(function(m) { m.previewZone = 'before'; });
+  return placeCharacterBooks(msgs, wbBefore, wbAfter).concat(placePromptDepth(out, depthEntries, preview));
 }
 function groupReplyN(g) { var n = GROUP_REPLY_N[groupCfgOf(g).replyN] || GROUP_REPLY_N.mid; return n[0] + '～' + n[1]; }
 function groupActionOn(g) { return !!(g.chatCfg && g.chatCfg.actionOn); }
@@ -248,19 +251,20 @@ function groupModTag(g, actorId, kind, attrs) {
 function groupDramaRules(g) {
   var names = groupMembers(g).map(groupLabel);
   var cc = groupChatCfg(g);
-  var langLine = cc.lang ? '这一幕用' + cc.lang + '写。' : '';
-  var trLine = cc.translate ? '外语对白后另起一行，以「〔译〕」开头给出中文翻译。' : '';
+  var langLine = '各成员按各自资料中的语言发言，旁白和动描用简体中文。';
+
   var illus = (typeof imgUse === 'function' && imgUse('drama') === 'gen')
     ? '再另起一行写 <配图>用一两句话描述这一幕的画面</配图>，这一行也不会显示出来。' : '';
+  if (illus) illus += naiPhotoRule(g,'drama');
   return promptTaggedRules('回复格式', [{ role: 'system', content: groupFill(g,
-    '【群剧情的写法】接着这一幕往下写，四百到八百字，有画面。群里是 ' + names.join('、') + '，每人按自己的人设和口吻，可以互相接话，但不是每个人每幕都要开口。对话放在引号里，点明是谁说的。不要用「名字：」这种聊天格式，不要写投票、红包、抽奖、悄悄话、禁言。不替{{user}}说话，不写{{user}}的内心。' + langLine + trLine +
+    '【群剧情的写法】接着这一幕往下写，四百到八百字，有画面。群里是 ' + names.join('、') + '，每人按自己的人设和口吻，可以互相接话，但不是每个人每幕都要开口。对话放在引号里，点明是谁说的。不要用「名字：」这种聊天格式，不要写投票、红包、抽奖、悄悄话、禁言。不替{{user}}说话，不写{{user}}的内心。' + langLine +
     '在回复的最后另起一行写 <前情>用一句话概括这一幕（30 字以内，第三人称，写清楚谁做了什么）</前情>。这一行不会显示出来。' + illus) }]);
 }
 function groupFormatRules(g) {
   var names = groupSpeakers(g).map(function(c) { return groupNick(g, c); });   // 被禁言的不能说话
   var cc = groupChatCfg(g);
-  var langLine = cc.lang ? '这个群里大家用' + cc.lang + '说话。' : '';
-  var trLine = cc.translate ? '每条消息的外语正文后另起一行，以「〔译〕」开头给出中文翻译。' : '';
+  var langLine = '各成员按各自资料中的语言发言，旁白和动描用简体中文。';
+  var trLine = dialogueTranslationRule(true);
   return promptTaggedRules('回复格式', [{ role: 'system', content: groupFill(g,
     '【群聊回复格式】接着群里的聊天往下说：不是每个人每次都要开口，谁会接这个话题谁就说，一共 ' + groupReplyN(g) + ' 条，像真的群聊一样有来有回、有人插话。' +
     '每条单独一行，开头写说话人的名字和冒号（名字只能是：' + names.join('、') + '），比如：\n' +
@@ -282,16 +286,24 @@ function groupSoloText(g, hist, signal, webPage) {
       var name = groupNick(g, c);
       var msgs = buildGroupMsgs(g, hist).concat(groupFormatRules(g));
       if (webPage) msgs.push.apply(msgs, webPage);
-      if (acc) msgs.push({ role: 'assistant', content: acc.trim() });
+      if (acc) msgs.push({ role: 'assistant', content: acc.trim().split('\n').filter(function(line){ return !/^\s*〔译〕/.test(line); }).join('\n') });
       msgs.push(activityAsk('这一次只写「' + name + '」一个人在群里要说的话（接着上面大家刚说的往下），每行以「' + name + '：」开头，0～3 条；按 TA 自己的性格来，觉得不用开口就只输出一个字：无。'));
       return llmRequest(msgs, { stream: false, signal: signal, cfg: cfg }).then(function(text) {
         text = typeof takeThink === 'function' ? takeThink(text).text : String(text || '');
         if (/^\s*[（(]?\s*无\s*[)）]?[。.]?\s*$/.test(text)) return;
         // 只要 TA 自己的话：没写名字的补上；写成别人说的丢掉
+        var canTranslate = false;
         text.split('\n').forEach(function(line) {
           if (!line.trim()) return;
           var m = line.match(/^\s*@?([^：:\n]{1,20}?)\s*[：:]/), other = m && others.filter(function(o) { return o !== c && [o.charAlias, o.charName, groupLabel(o), groupNick(g, o)].indexOf(m[1].trim()) >= 0; })[0];
-          if (other) return;
+          if (other) { canTranslate = false; return; }
+          var body = m ? line.slice(m[0].length).trim() : line.trim();
+          if (body.startsWith('〔译〕')) {
+            if (canTranslate) acc += '\n' + body;
+            canTranslate = false;
+            return;
+          }
+          canTranslate = true;
           acc += '\n' + (m && [c.charAlias, c.charName, name, groupNick(g, c)].indexOf(m[1].trim()) >= 0 ? line : name + '：' + line.trim());
         });
       }, function(err) { if (err && err.name === 'AbortError') throw err; lastErr = err; });
@@ -326,6 +338,7 @@ function groupCommitReply(g, hist, raw, list) {
     var m = line.match(/^\s*[【\[]?\s*@?([^：:\]】\n]{1,20}?)\s*[\]】]?\s*[：:]\s*(.*)$/);
     var name = m && m[1].trim();
     if (m && byName[name] && groupMuteUntil(g, byName[name])) { skip = true; cur = null; return; }   // 被禁言的人说的不要
+    if (m && cur && byName[name] === cur.id && /^〔译〕/.test(m[2])) { cur.text += '\n' + m[2]; return; }
     if (m && byName[name]) { cur = { id: byName[name], text: m[2] }; segs.push(cur); skip = false; return; }
     if (m && (name === userName || name === '{{user}}' || name === '用户')) { skip = true; cur = null; return; }   // 替用户说的话不要
     if (skip || !line.trim()) return;
@@ -374,7 +387,7 @@ function groupCommitReply(g, hist, raw, list) {
     });
   });
   whisperOrder.forEach(function(k) { var w = whispers[k]; added.push({ role: 'assistant', content: '', speaker: w.a, whisperChat: w, time: now }); });
-  added.forEach(function(m) { hist.push(m); if (list) renderHistMsg(m, list, null); });
+  added.forEach(function(m) { separateChatTranslation(m, groupChatCfg(g).translate === true); hist.push(m); if (list) renderHistMsg(m, list, null); });
   added.forEach(function(m) { if (m.play && typeof gpAfterAdd === 'function') gpAfterAdd(g, m); });
   mods.forEach(function(x) { groupModTag(g, x[0], x[1], x[2]); });
   return added;
@@ -1177,12 +1190,13 @@ function groupAutoTalk(g) {
 setInterval(groupAutoTick, 5 * 60000);
 // 成员们今天已经发生的事（TA 的今天，只给主动消息看）
 function groupTodayText(g) {
-  if (typeof lifeDays === 'undefined' || typeof lifeDayKey !== 'function') return '';
-  var hm = typeof lifeHm === 'function' ? lifeHm(Date.now()) : '99:99';
+  if (typeof lifeDays === 'undefined' || typeof lifeClock !== 'function') return '';
+  var now = Date.now();
   var lines = groupMembers(g).map(function(c) {
     var d = lifeDays[c.id];
-    if (!d || d.date !== lifeDayKey()) return '';
-    var done = (d.items || []).filter(function(it) { return String(it.time) <= hm; }).map(function(it) { return it.time + ' ' + it.text; });
+    var clock = lifeClock(c, now);
+    if (!d || d.date !== clock.date) return '';
+    var done = (d.items || []).filter(function(it) { return String(it.time) <= clock.hm; }).map(function(it) { return it.time + ' ' + it.text; });
     return done.length ? groupLabel(c) + '：' + done.join('；') : '';
   }).filter(Boolean);
   return lines.length ? '【大家今天的生活】（每个人自己的事，别人不一定知道）\n' + lines.join('\n') : '';

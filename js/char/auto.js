@@ -74,8 +74,12 @@ function autoPostAllowed(char) {
 // 记录最后几条对方发了但还没被回复的消息（只发出去、没按 ❄️ 请求回复的文字、图片、语音、拍一拍）
 function unrepliedUserMsgs(hist) {
   var out = [];
-  for (var i = hist.length - 1; i >= 0 && hist[i].role === 'user'; i--) {
-    if (!hist[i].recalled) out.unshift(hist[i]);
+  for (var i = hist.length - 1; i >= 0; i--) {
+    var m = hist[i];
+    if (m.callLog) break;
+    if (m.recalled || m.note || m.narr || m.action || m.cal) continue;
+    if (m.role !== 'user') break;
+    out.unshift(m);
   }
   return out;
 }
@@ -90,36 +94,39 @@ function autoIntimacyTone(char) {
   return '关系还在熟悉，语气轻松克制，可以分享小事或问候，暂时少用亲昵称呼。';
 }
 
+// 一次主动联系可能拆成多个气泡，只有首条带 autoPrevAt（首次可能为 0）。
+function unansweredAutoRounds(hist) {
+  var count = 0;
+  for (var i = hist.length - 1; i >= 0; i--) {
+    var item = hist[i];
+    if (item.callLog) break;
+    if (item.recalled || item.note || item.narr || item.action || item.cal) continue;
+    if (item.role === 'user') break;
+    if (item.role === 'assistant' && Number.isFinite(item.autoPrevAt)) count++;
+  }
+  return count;
+}
+
 function autoSendMessage(idx) {
   var char = charList[idx];
   var hist = getChatHistory(idx);
   var last = hist[hist.length - 1];
   var pending = unrepliedUserMsgs(hist);
+  var now = Date.now(), lastUser = null, lastSelf = null, call = null;
+  for (var k = hist.length - 1; k >= 0; k--) {
+    var item = hist[k];
+    if (item.recalled || item.note || item.narr || item.action || item.cal) continue;
+    if (item.callLog) { call = item; break; }
+    if (!Number.isFinite(item.time) || item.time <= 0 || item.time > now) continue;
+    if (item.role === 'user' && !lastUser) lastUser = item;
+    if (item.role === 'assistant' && !lastSelf) lastSelf = item;
+    if (lastUser && lastSelf) break;
+  }
   var gap = '';
-  // 优先用最后一条消息的时间（旧记录没有时间时退回本次打开后的记录）
-  var lastAt = (last && last.time) || char._lastChatAt;
-  if (lastAt) {
-    var mins = Math.round((Date.now() - lastAt) / 60000);
-    var ago = mins >= 60 ? Math.round(mins / 60) + ' 小时' : mins + ' 分钟';
-    gap = pending.length ? '对方最后一条消息是大约 ' + ago + '前发来的。' : '距离你们上次聊天大约过去了 ' + ago + '。';
-  }
-  // 你还没回 TA 的时候：把 TA 自己最近发出的几条摆出来，说清楚这些已经发过了，接着往下说，不要重说一遍、不要重新回答之前的话
-  var mine = [];
-  if (!pending.length) {
-    for (var i = hist.length - 1; i >= 0 && hist[i].role === 'assistant' && mine.length < 6; i--) {
-      if (!hist[i].recalled && !hist[i].cal && !hist[i].action && !hist[i].pat) mine.unshift(msgTextForAI(hist[i]));
-    }
-  }
-  var ask = pending.length
-    ? '对方发来的 ' + pending.length + ' 条消息你还没有回复（就是聊天记录最后那几条，拍一拍也算）。请你以「' + charAuthor(char).name + '」的身份' +
-      '先自然地回应这些消息；回应完如果还想继续聊，再决定要不要开启新的话题。自然简短，符合人设与当前关系。只输出消息内容本身。'
-    : mine.length
-    ? '「已发未回的消息」是你之前已经发出的内容，对方到现在还没回。' +
-      '这些已经发出去了。请你以「' + charAuthor(char).name + '」的身份，像真人隔了一会儿再发微信那样接着往下说：' +
-      '可以追一句、问问对方在忙什么、分享你这会儿在做的事、或者自然地换个话题。' +
-      '不要把上面的话重说一遍或者换个说法再说，也不要重新回答对方更早说过的话。自然简短，符合人设与当前关系。只输出消息内容本身。'
-    : '请你以「' + charAuthor(char).name + '」的身份主动给对方发一条消息，' +
-      '可以是分享日常、想念、追问之前的话题等，自然简短，符合人设与当前关系。只输出消息内容本身。';
+  if (lastSelf) gap += '你上次发消息距今 ' + chatGapText(now - lastSelf.time) + '。';
+  if (lastUser) gap += '对方上次发消息距今 ' + chatGapText(now - lastUser.time) + '。';
+  if (!gap && call?.time && call.time <= now) gap = '距离上次通话结束已过去 ' + chatGapText(now - call.time) + '。';
+  var ask = pending.length ? '对方还有 ' + pending.length + ' 条消息未回复。' : '';
   // v0.5 注入当前情绪状态到主动消息的提示词
   var moodHint = '';
   if (typeof emoDescribe === 'function') {
@@ -130,9 +137,12 @@ function autoSendMessage(idx) {
   var tone = settings.intimacyOn ? autoIntimacyTone(char) : '';
   var concern = settings.anxietyOn && typeof twilightAnxietyHint === 'function' ? twilightAnxietyHint(char, Date.now()) : '';
   var importantDates = importantDateContext(char, hist);
-  var sentData = mine.length ? [{ role: 'user', content: '【已发未回的消息】\n' + mine.join('\n') }] : [];
-  var msgs = charContextMsgs(idx).concat(chatFormatRules(char, importantDates), sentData, [activityAsk('【主动消息】现在是 ' + nowText(char) + '。' + gap + [moodHint, tone, concern, ask].filter(Boolean).join(' ') +
-    '\n不要写 (1h)、(read)、（已读）这类标时间或已读的记号，隔了多久小手机自己会显示。')]);
+  var unanswered = unansweredAutoRounds(hist);
+  if (unanswered) gap += '你已连续主动联系 ' + unanswered + ' 次，对方还没回复。';
+  var trace = {};
+  var msgs = buildMsgs(idx, hist, null, false, null, [], trace).concat(chatFormatRules(char, importantDates), [activityAsk(
+    '【主动消息】这是你主动发给对方的消息。现在是 ' + nowText(char) + '。' + gap + ask +
+    '结合双方最后的状态和实际过去的时间，判断现在的情况。' + [moodHint, tone, concern].filter(Boolean).join(' '))]);
   // TA 正在写的时候算这个聊天窗口「正在回复」：点开能看到正在输入、❄️ 变 ⏹（点了就打断），不会再叫一次回复撞在一起
   var gk = typeof genKey === 'function' ? genKey(char, true) : '', ctrl = new AbortController();
   var gen = { ctrl: ctrl, char: char, auto: true, typing: null, previews: function() { return []; } };
@@ -141,11 +151,21 @@ function autoSendMessage(idx) {
     if (gk && genStates[gk] === gen) { delete genStates[gk]; syncGenBtn(); }
     if (gen.typing) gen.typing.row.remove();
   }
-  return callApiOnce(msgs, char, ctrl.signal, true).then(function(text) {
+  var lastContent = last && last.content;
+  function outdated() {
+    return ctrl.signal.aborted || chatHistories[char.id] !== hist || !charList.includes(char) ||
+      !char.auto?.msgOn || hist[hist.length - 1] !== last || (last && last.content !== lastContent);
+  }
+  return callApiOnce(msgs, char, ctrl.signal, true, function(counts, sent, system) {
+    ppCapture(hist, trace, "主动", counts, msgs, sent, system);
+  }).then(function(text) {
+    var original = text;
     genDone();
-    if (ctrl.signal.aborted) return;
+    if (outdated()) return;
     text = stripQuotes(text);
-    var viewing = appChatRoom.classList.contains('active') && openingChatCharIdx === idx;
+    // 只有状态标记时静默结束，不制造空消息或触发失败重试。
+    if (text && !splitPrivateChatParts(text).length) return;
+    var viewing = appChatRoom.classList.contains('active') && charList[openingChatCharIdx] === char;
     var foreground = document.visibilityState === 'visible';
     var showNow = viewing;   // 聊天室开着就画进聊天列表（停在剧情那边时也画，切回来就看得到），另一边的按钮冒小红点
     if (viewing && typeof crMarkOtherView === 'function') crMarkOtherView(true);
@@ -163,6 +183,7 @@ function autoSendMessage(idx) {
     var added = commitAssistantReply(hist, text,
       showNow ? document.getElementById('chatMsgList') : null,
       showNow ? document.getElementById('chatRoomEmpty') : null, { autoPrevAt: autoPrevAt });
+    ppFinish(trace, original, added);
     if (!added.length) throw new Error('模型返回了内容，但没有可显示的回复');
     saveImportantDates(char, importantDates, dateChanges);
     if (typeof peekCaughtDone === 'function') peekCaughtDone(char);
@@ -179,7 +200,7 @@ function autoSendMessage(idx) {
     renderChatCharList();
   }, function(err) {
     genDone();
-    if (ctrl.signal.aborted) return;   // 用户点 ⏹ 打断的，不算失败
+    if (outdated()) return;
     throw err;
   });
 }
@@ -281,7 +302,10 @@ function autoTick() {
       mphoneStore.save('mphone_auto_next', autoNext);
     }
     var requestConfig = messageDue ? getApiCfg(char) : null;
-    Promise.resolve().then(function() { return run(idx); }).then(function() {
+    Promise.resolve().then(function() {
+      var currentIdx = charList.indexOf(char);
+      if (currentIdx >= 0) return run(currentIdx);
+    }).then(function() {
       if (messageDue) saveMessagePlan(autoMessagePlan(a, Date.now(), interval));
     }, function(err) {
       if (mphoneIsSleeping() || explainError(err).id === 'sleeping') {
@@ -294,7 +318,7 @@ function autoTick() {
       }
       if (!messageDue) { console.warn('[Mphone] 自主活动失败:', err); return; }
       var explanation = explainError(err);
-      var retry = autoRetryable(err, explanation.id) && retryCount < AUTO_RETRY_MINUTES.length;
+      var retry = !llmThinkingError(err) && autoRetryable(err, explanation.id) && retryCount < AUTO_RETRY_MINUTES.length;
       var next = autoMessagePlan(a, Date.now(), interval);
       if (retry) {
         next.at = Date.now() + AUTO_RETRY_MINUTES[retryCount] * 60000;
